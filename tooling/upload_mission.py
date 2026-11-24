@@ -20,6 +20,8 @@ from __future__ import annotations
 import os
 import sys
 import time
+import logging
+
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,8 @@ from app.navproxy.tooling.mavlink_compiler import (
 from app.navproxy.tooling.mavlink_emitter import (
     emit_mission_stream,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 class MissionUploadError(RuntimeError):
     """Raised when a MAVLink mission cannot be uploaded."""
@@ -164,6 +168,55 @@ def describe_ack_result(result: int) -> str:
     return enum_entry.name
 
 
+def clear_existing_mission(
+    connection: mavutil.mavfile,
+    mission_type: int,
+    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+) -> None:
+    """Clear the existing mission and reset its execution state."""
+
+    heartbeat = connection.wait_heartbeat(
+        timeout=timeout_seconds,
+    )
+
+    if heartbeat is None:
+        raise MissionUploadError(
+            "Cannot verify aircraft armed state before clearing mission."
+        )
+
+    if heartbeat.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED:
+        raise MissionUploadError(
+            "Cannot clear mission while aircraft is armed."
+        )
+
+    connection.mav.mission_clear_all_send(
+        connection.target_system,
+        connection.target_component,
+        mission_type,
+    )
+
+    response = connection.recv_match(
+        type="MISSION_ACK",
+        blocking=True,
+        timeout=timeout_seconds,
+    )
+
+    if response is None:
+        raise MissionUploadError(
+            "Timed out waiting for mission clear acknowledgement."
+        )
+
+    result = int(response.type)
+
+    if result != mavutil.mavlink.MAV_MISSION_ACCEPTED:
+        raise MissionUploadError(
+            "Vehicle rejected mission clear: "
+            f"{describe_ack_result(result)} ({result})."
+        )
+
+    LOGGER.info("Existing mission cleared by the vehicle.")
+
+
 def upload_mission(
     connection: mavutil.mavfile,
     items: list[dict[str, Any]],
@@ -173,6 +226,11 @@ def upload_mission(
     max_count_retries: int = DEFAULT_MAX_COUNT_RETRIES,
 ) -> None:
     """Upload native mission items using the MAVLink mission protocol."""
+
+    clear_existing_mission(
+        connection=connection,
+        mission_type=mission_type,
+    )
 
     item_count = len(items)
     upload_started_at = time.monotonic()

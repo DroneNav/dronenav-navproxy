@@ -36,6 +36,8 @@ def build_telemetry_message(
     flight_execution_id: str,
     flight_id: str,
     telemetry: TelemetryReading,
+    active_operational_element: str,
+    active_route_segment_index: int,
 ) -> dict[str, Any]:
     """Build one scheduled-flight telemetry message."""
 
@@ -54,6 +56,8 @@ def build_telemetry_message(
         "armed": telemetry.armed,
         "heartbeat_active": telemetry.heartbeat_active,
         "mission_sequence": telemetry.mission_sequence,
+        "active_operational_element": active_operational_element,
+        "active_route_segment_index": active_route_segment_index,
         "battery_percent": telemetry.battery_percent,
         "energy_health": telemetry.energy_health,
         "navigation_health": telemetry.navigation_health,
@@ -110,6 +114,8 @@ class TelemetryPublisher:
         flight_execution_id: str,
         flight_id: str,
         telemetry: TelemetryReading,
+        active_operational_element: str,
+        active_route_segment_index: int,
     ) -> None:
         """Publish one telemetry reading."""
 
@@ -117,6 +123,8 @@ class TelemetryPublisher:
             flight_execution_id=flight_execution_id,
             flight_id=flight_id,
             telemetry=telemetry,
+            active_operational_element=active_operational_element,
+            active_route_segment_index=active_route_segment_index,
         )
 
         self._channel.basic_publish(

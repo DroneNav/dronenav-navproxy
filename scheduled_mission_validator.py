@@ -131,6 +131,7 @@ def expected_frame_id(
     if command_name in {
         "MAV_CMD_NAV_TAKEOFF",
         "MAV_CMD_NAV_WAYPOINT",
+        "MAV_CMD_NAV_LOITER_TIME",
         "MAV_CMD_NAV_LAND",
     }:
         return int(

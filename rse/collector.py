@@ -17,7 +17,6 @@ from app.navproxy.telemetry.telemetry_publisher import (
 )
 from app.models.flight_execution_model import (
     select_flight_execution_route_ranges,
-    select_flight_execution_route_segment_index,
 )
 from app.models.route_occupancy_state_model import (
     select_route_occupancy_state,
@@ -338,10 +337,14 @@ def get_managed_intersections_for_mission_sequence(
 def get_flight_managed_intersection(
     route_ranges: list[dict],
     route_node_id,
+    sequence_number,
 ) -> dict | None:
-    """Return a Flight Execution's managed intersection by Route Node."""
+    """Return a managed intersection for a specific Route occurrence."""
 
     for route in route_ranges:
+        if route["sequence_number"] != sequence_number:
+            continue
+
         for intersection in route.get(
             "managed_intersections", []
         ):
@@ -430,7 +433,7 @@ def grant_next_intersection_hold(
     route_node_id,
     flight_band_id,
     assigned_relative_altitude_ft,
-    expected_flight_execution_id=None,
+    expected_route_occupancy_state_id=None,
 ):
     """Grant the oldest eligible HOLD after intersection clearance."""
 
@@ -447,9 +450,9 @@ def grant_next_intersection_hold(
         return None
 
     if (
-        expected_flight_execution_id is not None
-        and str(candidate["flight_execution_id"])
-        != str(expected_flight_execution_id)
+        expected_route_occupancy_state_id is not None
+        and str(candidate["route_occupancy_state_id"])
+        != str(expected_route_occupancy_state_id)
     ):
         return None
 
@@ -459,6 +462,7 @@ def grant_next_intersection_hold(
     intersection = get_flight_managed_intersection(
         route_ranges,
         route_node_id,
+        candidate["sequence_number"],
     )
 
     if intersection is None:
@@ -499,6 +503,17 @@ def grant_next_intersection_hold(
             assigned_relative_altitude_ft=assigned_relative_altitude_ft,
         )
 
+        if (
+            next_hold is None
+            or str(next_hold["flight_execution_id"])
+            != str(candidate["flight_execution_id"])
+            or str(next_hold["route_id"])
+            != str(candidate["route_id"])
+            or next_hold["sequence_number"]
+            != candidate["sequence_number"]
+        ):
+            return None
+
         active_intersection = (
             select_active_flight_intersection(
                 connection,
@@ -512,13 +527,6 @@ def grant_next_intersection_hold(
             active_intersection is not None
             and str(active_intersection["route_node_id"])
             != str(route_node_id)
-        ):
-            return None
-
-        if (
-            next_hold is None
-            or str(next_hold["flight_execution_id"])
-            != str(candidate["flight_execution_id"])
         ):
             return None
 
@@ -540,6 +548,7 @@ def grant_next_intersection_hold(
         clear_route_intersection_hold(
             connection,
             route_id=next_hold["route_id"],
+            sequence_number=next_hold["sequence_number"],
             flight_execution_id=next_hold[
                 "flight_execution_id"
             ],
@@ -570,6 +579,95 @@ def grant_next_intersection_hold(
         }
 
 
+def grant_route_capacity_hold(
+    *,
+    route_id,
+    flight_band_id,
+):
+    """Grant the oldest HOLD waiting for released Route capacity."""
+
+    oldest_hold = get_oldest_route_capacity_hold(
+        route_id=route_id,
+        flight_band_id=flight_band_id,
+    )
+
+    if oldest_hold is None:
+        return None
+
+    return grant_next_intersection_hold(
+        route_node_id=oldest_hold[
+            "intersection_hold_route_node_id"
+        ],
+        flight_band_id=oldest_hold[
+            "flight_band_id"
+        ],
+        assigned_relative_altitude_ft=int(
+            oldest_hold[
+                "assigned_relative_altitude_ft"
+            ]
+        ),
+        expected_route_occupancy_state_id=oldest_hold[
+            "route_occupancy_state_id"
+        ],
+    )
+
+
+def process_off_network_telemetry(
+    *,
+    message,
+    route,
+    flight_execution_id,
+) -> list[dict]:
+    """Release Route occupancy when an aircraft exits the network."""
+
+    with engine.begin() as connection:
+        lock_flight_intersection(
+            connection,
+            flight_execution_id=flight_execution_id,
+        )
+
+        occupancy = select_route_occupancy_state(
+            connection,
+            route_id=route["route_id"],
+            sequence_number=route["sequence_number"],
+            flight_execution_id=flight_execution_id,
+        )
+
+        if occupancy is None or occupancy["state"] != "active":
+            return []
+
+        if occupancy["intersection_hold_route_node_id"] is not None:
+            return []
+
+        active_intersection = select_active_flight_intersection(
+            connection,
+            flight_execution_id=flight_execution_id,
+        )
+
+        if active_intersection is not None:
+            return []
+
+        update_route_occupancy_state(
+            connection,
+            route_id=route["route_id"],
+            sequence_number=route["sequence_number"],
+            flight_execution_id=flight_execution_id,
+            actual_exit_time=message["observed_at"],
+            last_state_change_at=message["observed_at"],
+            state="exited",
+        )
+
+    granted_message = grant_route_capacity_hold(
+        route_id=route["route_id"],
+        flight_band_id=occupancy["flight_band_id"],
+    )
+
+    if granted_message is not None:
+        return [granted_message]
+
+    return []
+
+
 def process_telemetry(message: dict) -> list[dict] | None:
     """
     Process a raw telemetry observation.
@@ -588,16 +686,13 @@ def process_telemetry(message: dict) -> list[dict] | None:
         str(flight_execution_id)
     )
 
-    active_route_segment_index = (
-        select_flight_execution_route_segment_index(
-            flight_execution_id
-        )
+    active_route_segment_index = message.get(
+        "active_route_segment_index"
     )
 
     if active_route_segment_index is None:
         raise ValueError(
-            "Flight Execution not found: "
-            f"{flight_execution_id}"
+            "Telemetry message is missing active_route_segment_index."
         )
 
     mission_sequence = message.get(
@@ -615,6 +710,13 @@ def process_telemetry(message: dict) -> list[dict] | None:
     )
 
     route = route_ranges[route_index]
+
+    if message.get("active_operational_element") == "off_network":
+        return process_off_network_telemetry(
+            message=message,
+            route=route,
+            flight_execution_id=flight_execution_id,
+        )
 
     previous_route = (
         route_ranges[route_index - 1]
@@ -713,7 +815,8 @@ def process_telemetry(message: dict) -> list[dict] | None:
     final_route = route_ranges[-1]
 
     is_final_route_exit = (
-        route_id == final_route["route_id"]
+        route["sequence_number"] == final_route["sequence_number"]
+        and route_id == final_route["route_id"]
         and int(mission_sequence)
         == final_route["end_mission_sequence"]
     )
@@ -784,6 +887,7 @@ def process_telemetry(message: dict) -> list[dict] | None:
             update_active_route_position(
                 connection,
                 route_id=route_id,
+                sequence_number=route["sequence_number"],
                 flight_execution_id=flight_execution_id,
                 latitude=message["latitude"],
                 longitude=message["longitude"],
@@ -825,6 +929,7 @@ def process_telemetry(message: dict) -> list[dict] | None:
                 select_route_occupancy_state(
                     connection,
                     route_id=route_id,
+                    sequence_number=route["sequence_number"],
                     flight_execution_id=flight_execution_id,
                 )
             )
@@ -950,6 +1055,7 @@ def process_telemetry(message: dict) -> list[dict] | None:
                 hold_state_id = set_route_intersection_hold(
                     connection,
                     route_id=route["route_id"],
+                    sequence_number=route["sequence_number"],
                     flight_execution_id=flight_execution_id,
                     route_node_id=managed_route_node_id,
                     flight_band_id=intersection_occupancy[
@@ -965,6 +1071,7 @@ def process_telemetry(message: dict) -> list[dict] | None:
                 hold_occupancy = select_route_occupancy_state(
                     connection,
                     route_id=route["route_id"],
+                    sequence_number=route["sequence_number"],
                     flight_execution_id=flight_execution_id,
                 )
 
@@ -998,6 +1105,7 @@ def process_telemetry(message: dict) -> list[dict] | None:
             outgoing_occupancy = select_route_occupancy_state(
                 connection,
                 route_id=route_id,
+                sequence_number=route["sequence_number"],
                 flight_execution_id=flight_execution_id,
             )
 
@@ -1079,6 +1187,7 @@ def process_telemetry(message: dict) -> list[dict] | None:
             previous_occupancy = select_route_occupancy_state(
                 connection,
                 route_id=intersection_from_route["route_id"],
+                sequence_number=intersection_from_route["sequence_number"],
                 flight_execution_id=flight_execution_id,
             )
 
@@ -1248,6 +1357,7 @@ def process_telemetry(message: dict) -> list[dict] | None:
         current_route_occupancy = select_route_occupancy_state(
             connection,
             route_id=route_id,
+            sequence_number=route["sequence_number"],
             flight_execution_id=flight_execution_id,
         )
 
@@ -1263,6 +1373,7 @@ def process_telemetry(message: dict) -> list[dict] | None:
                 select_route_occupancy_state(
                     connection,
                     route_id=previous_route_id,
+                    sequence_number=previous_route["sequence_number"],
                     flight_execution_id=flight_execution_id,
                 )
             )
@@ -1271,6 +1382,7 @@ def process_telemetry(message: dict) -> list[dict] | None:
             update_route_occupancy_state(
                 connection,
                 route_id=previous_route_id,
+                sequence_number=previous_route["sequence_number"],
                 flight_execution_id=flight_execution_id,
                 actual_exit_time=message["observed_at"],
                 last_state_change_at=message["observed_at"],
@@ -1281,6 +1393,7 @@ def process_telemetry(message: dict) -> list[dict] | None:
             update_route_occupancy_state(
                 connection,
                 route_id=route_id,
+                sequence_number=route["sequence_number"],
                 flight_execution_id=flight_execution_id,
                 actual_entry_time=message["observed_at"],
                 actual_exit_time=current_route_exit_time,
@@ -1325,30 +1438,12 @@ def process_telemetry(message: dict) -> list[dict] | None:
             navproxy_messages.append(granted_message)
 
     if released_route is not None:
-        oldest_hold = get_oldest_route_capacity_hold(
+        granted_message = grant_route_capacity_hold(
             **released_route
         )
 
-        if oldest_hold is not None:
-            granted_message = grant_next_intersection_hold(
-                route_node_id=oldest_hold[
-                    "intersection_hold_route_node_id"
-                ],
-                flight_band_id=oldest_hold[
-                    "flight_band_id"
-                ],
-                assigned_relative_altitude_ft=int(
-                    oldest_hold[
-                        "assigned_relative_altitude_ft"
-                    ]
-                ),
-                expected_flight_execution_id=oldest_hold[
-                    "flight_execution_id"
-                ],
-            )
-
-            if granted_message is not None:
-                navproxy_messages.append(granted_message)
+        if granted_message is not None:
+            navproxy_messages.append(granted_message)
 
     route["_last_processed_segment_sequence"] = int(
         mission_sequence

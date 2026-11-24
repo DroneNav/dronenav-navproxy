@@ -162,6 +162,7 @@ def get_flight_intersection_state(
 def get_flight_intersection_hold_position(
     *,
     route_id,
+    sequence_number,
     flight_execution_id,
 ) -> int | None:
     """Return the assigned intersection HOLD queue position."""
@@ -170,6 +171,7 @@ def get_flight_intersection_hold_position(
         occupancy = select_route_occupancy_state(
             connection,
             route_id=route_id,
+            sequence_number=sequence_number,
             flight_execution_id=flight_execution_id,
         )
 

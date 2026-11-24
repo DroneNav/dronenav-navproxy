@@ -1907,10 +1907,10 @@ def interpret_flight_execution(
         **arrival_assertion,
     })
 
-    landing_coordinate = arrival_assertion["parameters"]["coordinate"]
-
     if landing_assignment is not None:
         landing_coordinate = landing_assignment["coordinate"]
+    else:
+        landing_coordinate = arrival_assertion["parameters"]["coordinate"]
 
     route_assertions = build_route_assertions(
         flight_execution=flight_execution,
@@ -1931,13 +1931,20 @@ def interpret_flight_execution(
     )
 
     outbound_route_assertions = route_assertions
-
     return_route_assertions = []
 
     if destination_type == "drop_address":
-        return_route_assertions = build_return_route_assertions(
-            outbound_route_assertions
-        )
+        route_count = len(route_assertions)
+
+        if route_count == 0 or route_count % 2 != 0:
+            raise FlightExecutionCompileError(
+                "Invalid Drop Address Route sequence."
+            )
+
+        midpoint = route_count // 2
+
+        outbound_route_assertions = route_assertions[:midpoint]
+        return_route_assertions = route_assertions[midpoint:]
 
     for route_assertion in route_assertions:
         assertions.append({
@@ -2121,10 +2128,10 @@ def interpret_flight_execution(
             if "waypoint_index" in item
         }
 
-        terminal_transition = build_arrival_transition(
-            arrival_assertion["parameters"]["coordinate"],
-            route_conformance_segments[:outbound_segment_count],
-        )
+        terminal_transition = {
+            "coordinate": return_conformance_segments[0]["start_coordinate"],
+            "diameter_ft": TRANSITION_DIAMETER_FT,
+        }
 
         drop_address_excursion = {
             "exit_sequence": network_waypoints[

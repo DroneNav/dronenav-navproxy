@@ -722,8 +722,22 @@ def _execute_flight_execution(
 
     try:
         _start_flight(context)
-    except Exception:
-        control_consumer.close()
+    except BaseException:
+        try:
+            control_consumer.close()
+        except Exception:
+            LOGGER.exception(
+                "Failed to close control consumer during startup"
+            )
+
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                LOGGER.exception(
+                    "Failed to close MAVLink connection during startup"
+                )
+
         raise
 
     context = replace(
@@ -1042,12 +1056,6 @@ def _execute_flight_execution(
                     energy_health=energy_estimate.health,
                 )
 
-            telemetry_publisher.publish(
-                flight_execution_id=context.flight_execution_id,
-                flight_id=context.flight_id,
-                telemetry=telemetry,
-            )
-
             failsafe_decision = evaluate_failsafe(
                 telemetry
             )
@@ -1199,11 +1207,29 @@ def _execute_flight_execution(
                             ],
                         )
 
+                        from app.services.flight_execution_service import advance_flight_execution_route_segment
+
+                        advance_flight_execution_route_segment(
+                            context.flight_execution_id,
+                            context.active_route_segment_index,
+                        )
+
                         LOGGER.info(
                             "Transitioned from off_network to Route authority: "
-                            "sequence=%s",
+                            "sequence=%s return_segment_index=%s "
+                            "total_segments=%s",
                             telemetry.mission_sequence,
+                            context.active_route_segment_index,
+                            len(context.compiler_ir["mission"]["route_conformance_segments"]),
                         )
+
+            telemetry_publisher.publish(
+                flight_execution_id=context.flight_execution_id,
+                flight_id=context.flight_id,
+                telemetry=telemetry,
+                active_operational_element=context.active_operational_element,
+                active_route_segment_index=context.active_route_segment_index,
+            )
 
             if (
                 context.active_operational_element
@@ -1333,6 +1359,7 @@ def _execute_flight_execution(
                 intersection_hold_position = (
                     get_flight_intersection_hold_position(
                         route_id=segment["route_id"],
+                        sequence_number=segment["route_index"] + 1,
                         flight_execution_id=context.flight_execution_id,
                     )
                 )
@@ -1804,14 +1831,31 @@ def _execute_flight_execution(
                 and not intersection_guided_requested
                 and not intersection_auto_resume_requested
             ):
-                crossed = evaluate_route_segment_boundary_crossing(
-                    telemetry,
-                    segment,
-                )
+                if managed_intersection is not None:
+                    crossed = (
+                        evaluate_managed_intersection_segment_advancement(
+                            context.compiler_ir,
+                            telemetry,
+                            segment,
+                            managed_intersection,
+                        )
+                    )
+                else:
+                    crossed = evaluate_route_segment_boundary_crossing(
+                        telemetry,
+                        segment,
+                    )
 
-                if ( crossed and context.active_route_segment_index
-                     < len(context.compiler_ir["mission"]["route_conformance_segments"]) - 1 ):
-
+                if (
+                    crossed
+                    and context.active_route_segment_index
+                    < len(context.compiler_ir["mission"]["route_conformance_segments"]) - 1
+                    and (
+                        excursion is None
+                        or context.active_route_segment_index + 1
+                        != excursion["return_segment_index"]
+                    )
+                ):
                     context = replace(
                         context,
                         active_route_segment_index=(
@@ -2636,14 +2680,25 @@ def _execute_flight_execution(
     finally:
         try:
             control_consumer.close()
-        finally:
+        except Exception:
+            LOGGER.exception(
+                "Failed to close control consumer"
+            )
+
+        try:
             telemetry_publisher.close()
+        except Exception:
+            LOGGER.exception(
+                "Failed to close telemetry publisher"
+            )
 
         if connection is not None:
-           try:
-               connection.close()
-           except (AttributeError, OSError):
-               pass 
+            try:
+                connection.close()
+            except Exception:
+                LOGGER.exception(
+                    "Failed to close MAVLink connection"
+                )
 
 
     final_coordinates = actual_path_sampler.finish()
@@ -3034,6 +3089,65 @@ def is_last_segment_of_route(
         segments[next_flat_index]["route_index"]
         != segment["route_index"]
     )
+
+
+def evaluate_managed_intersection_segment_advancement(
+    compiler_ir: dict[str, Any],
+    telemetry: TelemetryReading,
+    segment: dict[str, Any],
+    managed_intersection: dict[str, Any],
+) -> bool:
+    """Determine whether the aircraft has entered the outgoing lane."""
+
+    if telemetry.mission_sequence is None:
+        return False
+
+    next_index = segment["flat_segment_index"] + 1
+
+    next_segment = get_route_conformance_segment(
+        compiler_ir,
+        next_index,
+    )
+
+    if next_segment is None:
+        return False
+
+    if (
+        next_segment["route_index"]
+        != managed_intersection["to_route_index"]
+        or next_segment["route_segment_index"]
+        != managed_intersection["to_route_segment_index"]
+    ):
+        return False
+
+    mission_segment_index = get_route_segment_index_for_mission_sequence(
+        compiler_ir,
+        telemetry.mission_sequence,
+    )
+
+    if mission_segment_index != next_index:
+        return False
+
+    reversed_segment = {
+        **next_segment,
+        "operational_start_coordinate": (
+            next_segment["operational_end_coordinate"]
+        ),
+        "operational_end_coordinate": (
+            next_segment["operational_start_coordinate"]
+        ),
+    }
+
+    if evaluate_route_segment_boundary_crossing(
+        telemetry,
+        reversed_segment,
+    ):
+        return False
+
+    return evaluate_lane_conformance(
+        telemetry,
+        next_segment,
+    )["inside"]
 
 
 def evaluate_route_segment_boundary_crossing(
