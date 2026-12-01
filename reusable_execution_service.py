@@ -10,21 +10,19 @@ from app.config.constants import (
     DEFAULT_API_TIMEOUT_SECONDS,
 )
 
-from .geofence import build_geofence_commands
-from .reusable_simulator import ReusableFlightSimulator
+from .geofence_service import (
+    build_geofence_commands,
+    collect_site_exclusions,
+    initialize_geofence,
+    program_geofence,
+    enable_geofence,
+)
 from .tooling.compile_geofence import compile_geofence_commands
 from .tooling.emit_geofence import emit_geofence
-
-from pymavlink import mavutil
 
 from .tooling.upload_mission import (
     DEFAULT_CONNECTION,
     connect_vehicle,
-    upload_mission,
-)
-from .tooling.mavlink_parameters import (
-    read_parameter,
-    set_parameter,
 )
 from .flight_log_service import (
     FlightProcessContext,
@@ -164,11 +162,19 @@ def run_reusable_navproxy_process(
         10.0,
     )
 
-    upload_mission(
-        connection,
-        items=geofence_items,
-        mission_type=mavutil.mavlink.MAV_MISSION_TYPE_FENCE,
+    initialize_geofence(connection)
+
+    geofence_configuration = program_geofence(
+        connection=connection,
+        geofence_items=geofence_items,
+        maximum_altitude_ft=geofence_definition["maximum_altitude_ft"],
     )
+
+    verified_altitude_meters = (
+        geofence_configuration["maximum_altitude_meters"]
+    )
+
+    verified_fence_type = geofence_configuration["fence_type"]
 
     LOGGER.info(
         "Geofence uploaded successfully: execution=%s items=%d",
@@ -176,61 +182,11 @@ def run_reusable_navproxy_process(
         len(geofence_items),
     )
 
-    maximum_altitude_meters = feet_to_meters(
-        geofence_definition["maximum_altitude_ft"]
-    )
-
-    set_parameter(
-        connection,
-        "FENCE_ALT_MAX_TP",
-        0.0,
-        timeout_seconds=5.0,
-    )
-
-    set_parameter(
-        connection,
-        "FENCE_ALT_MAX",
-        maximum_altitude_meters,
-        timeout_seconds=5.0,
-    )
-
-    verified_altitude_meters = read_parameter(
-        connection,
-        "FENCE_ALT_MAX",
-        timeout_seconds=5.0,
-    )
-
-    if abs(verified_altitude_meters - maximum_altitude_meters) > 0.01:
-        raise RuntimeError(
-            "FENCE_ALT_MAX verification failed: "
-            f"expected={maximum_altitude_meters} "
-            f"actual={verified_altitude_meters}"
-        )
-
     LOGGER.info(
         "Fence altitude configured: execution=%s altitude_m=%.2f",
         flight_execution_id,
         verified_altitude_meters,
     )
-
-    set_parameter(
-        connection,
-        "FENCE_TYPE",
-        5.0,
-        timeout_seconds=5.0,
-    )
-
-    verified_fence_type = read_parameter(
-        connection,
-        "FENCE_TYPE",
-        timeout_seconds=5.0,
-    )
-
-    if verified_fence_type != 5.0:
-        raise RuntimeError(
-            "FENCE_TYPE verification failed: "
-            f"expected=5.0 actual={verified_fence_type}"
-        )
 
     LOGGER.info(
         "Fence type configured: execution=%s fence_type=%s",
@@ -238,24 +194,7 @@ def run_reusable_navproxy_process(
         verified_fence_type,
     )
 
-    set_parameter(
-        connection,
-        "FENCE_ENABLE",
-        1.0,
-        timeout_seconds=5.0,
-    )
-
-    verified_fence_enable = read_parameter(
-        connection,
-        "FENCE_ENABLE",
-        timeout_seconds=5.0,
-    )
-
-    if verified_fence_enable != 1.0:
-        raise RuntimeError(
-            "FENCE_ENABLE verification failed: "
-            f"expected=1.0 actual={verified_fence_enable}"
-        )
+    verified_fence_enable = enable_geofence(connection)
 
     LOGGER.info(
         "Fence enabled: execution=%s fence_enable=%s",
@@ -316,7 +255,6 @@ def resolve_governing_geometry(
                 "ground_elevation_ft": min(attribute["ground_elevation_ft"]
                     for attribute in zone["zone_attributes"]),
                 "zone_id": zone["zone_id"],
-                "restricted_zones": [],
             }
 
     site_id = site["site_id"]
@@ -333,11 +271,6 @@ def resolve_governing_geometry(
             "ground_elevation_ft": min(attribute["ground_elevation_ft"]
                 for attribute in site["site_attributes"]),
             "site_id": site_id,
-            "restricted_zones": [
-                zone
-                for zone in zones
-                if zone["zone_type"] == "restricted"
-            ],
         }
 
     return None
@@ -442,21 +375,23 @@ def build_geofence_definition(
 ) -> dict[str, Any]:
     """Build the geofence definition from the governing geometry."""
 
-    return {
+    geofence_definition = {
         "inclusion_geometry": governing_geometry["geometry"],
         "maximum_altitude_ft": (
             governing_geometry["ground_elevation_ft"]
             + governing_geometry["maximum_altitude_ft"]
         ),
-        "exclusion_geometries": [
-            zone["geometry"]
-            for zone in governing_geometry["restricted_zones"]
-        ],
+        "exclusion_geometries": [],
+        "circular_exclusions": [],
     }
 
-def feet_to_meters(value: float) -> float:
-    """Convert feet to meters."""
+    if governing_geometry["geometry_type"] == "site":
+        geofence_definition.update(
+            collect_site_exclusions(
+                governing_geometry["site_id"],
+            )
+        )
 
-    return value * 0.3048
+    return geofence_definition
 
 
