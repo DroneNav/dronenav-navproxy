@@ -10,6 +10,12 @@ from app.config.constants import (
     DEFAULT_API_TIMEOUT_SECONDS,
 )
 
+from .fc_adapters.ardupilot import (
+    verify_obstacle_avoidance_configuration,
+)
+
+from .reusable_simulator import ReusableFlightSimulator
+
 from .geofence_service import (
     build_geofence_commands,
     collect_site_exclusions,
@@ -157,51 +163,6 @@ def run_reusable_navproxy_process(
         len(geofence_items),
     )
 
-    connection = connect_vehicle(
-        DEFAULT_CONNECTION,
-        10.0,
-    )
-
-    initialize_geofence(connection)
-
-    geofence_configuration = program_geofence(
-        connection=connection,
-        geofence_items=geofence_items,
-        maximum_altitude_ft=geofence_definition["maximum_altitude_ft"],
-    )
-
-    verified_altitude_meters = (
-        geofence_configuration["maximum_altitude_meters"]
-    )
-
-    verified_fence_type = geofence_configuration["fence_type"]
-
-    LOGGER.info(
-        "Geofence uploaded successfully: execution=%s items=%d",
-        flight_execution_id,
-        len(geofence_items),
-    )
-
-    LOGGER.info(
-        "Fence altitude configured: execution=%s altitude_m=%.2f",
-        flight_execution_id,
-        verified_altitude_meters,
-    )
-
-    LOGGER.info(
-        "Fence type configured: execution=%s fence_type=%s",
-        flight_execution_id,
-        verified_fence_type,
-    )
-
-    verified_fence_enable = enable_geofence(connection)
-
-    LOGGER.info(
-        "Fence enabled: execution=%s fence_enable=%s",
-        flight_execution_id,
-        verified_fence_enable,
-    )
-
     context = FlightProcessContext(
         root_flight_execution_id=flight_execution_id,
         flight_execution_id=flight_execution_id,
@@ -209,24 +170,119 @@ def run_reusable_navproxy_process(
         lifecycle_phase="pre_flight",
     )
 
-    append_flight_log(
-        context=context,
-        lifecycle_phase="pre_flight",
-        event_type="geofence_configured",
-        event_status="completed",
-        message=(
-            "Reusable preflight configured and enabled the governed geofence "
-            "on the flight controller."
-        ),
-        details={
-            "geofence_item_count": len(geofence_items),
-            "maximum_altitude_ft": geofence_definition["maximum_altitude_ft"],
-            "maximum_altitude_meters": verified_altitude_meters,
-            "fence_type": verified_fence_type,
-            "fence_enabled": verified_fence_enable,
-            "governing_geometry_type": governing_geometry["geometry_type"],
-        },
+    connection = connect_vehicle(
+        DEFAULT_CONNECTION,
+        10.0,
     )
+
+    event_type = "obstacle_avoidance_verification"
+
+    try:
+        verify_obstacle_avoidance_configuration(
+            connection,
+        )
+
+        append_flight_log(
+            context=context,
+            lifecycle_phase="pre_flight",
+            event_type=event_type,
+            event_status="completed",
+            message="Obstacle avoidance configuration verified.",
+        )
+
+        event_type = "geofence_configured"
+
+        initialize_geofence(connection)
+
+        geofence_configuration = program_geofence(
+            connection=connection,
+            geofence_items=geofence_items,
+            maximum_altitude_ft=geofence_definition["maximum_altitude_ft"],
+        )
+
+        verified_altitude_meters = (
+            geofence_configuration["maximum_altitude_meters"]
+        )
+
+        verified_fence_type = geofence_configuration["fence_type"]
+
+        LOGGER.info(
+            "Geofence uploaded successfully: execution=%s items=%d",
+            flight_execution_id,
+            len(geofence_items),
+        )
+
+        LOGGER.info(
+            "Fence altitude configured: execution=%s altitude_m=%.2f",
+            flight_execution_id,
+            verified_altitude_meters,
+        )
+
+        LOGGER.info(
+            "Fence type configured: execution=%s fence_type=%s",
+            flight_execution_id,
+            verified_fence_type,
+        )
+
+        verified_fence_enable = enable_geofence(connection)
+
+        LOGGER.info(
+            "Fence enabled: execution=%s fence_enable=%s",
+            flight_execution_id,
+            verified_fence_enable,
+        )
+
+        append_flight_log(
+            context=context,
+            lifecycle_phase="pre_flight",
+            event_type=event_type,
+            event_status="completed",
+            message=(
+                "Reusable preflight configured and enabled "
+                "the governed geofence on the flight controller."
+            ),
+            details={
+                "geofence_item_count": len(geofence_items),
+                "maximum_altitude_ft": geofence_definition["maximum_altitude_ft"],
+                "maximum_altitude_meters": verified_altitude_meters,
+                "fence_type": verified_fence_type,
+                "fence_enabled": verified_fence_enable,
+                "governing_geometry_type": governing_geometry["geometry_type"],
+            },
+        )
+
+    except Exception as error:
+        LOGGER.exception(
+            "Reusable flight controller preparation failed: "
+            "execution=%s event=%s",
+            flight_execution_id,
+            event_type,
+        )
+
+        try:
+            append_flight_log(
+                context=context,
+                lifecycle_phase="pre_flight",
+                event_type=event_type,
+                event_status="failed",
+                message="Flight controller preparation failed.",
+                details={
+                    "failure_message": str(error),
+                },
+            )
+        except Exception:
+            LOGGER.exception(
+                "Failed to record flight controller preparation failure"
+            )
+
+        try:
+            connection.close()
+        except Exception:
+            LOGGER.exception(
+                "Failed to close MAVLink connection"
+            )
+
+        raise
 
 
 def resolve_governing_geometry(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pymavlink import mavutil
+from ..tooling.mavlink_parameters import read_parameter
 
 import struct
 
@@ -9,6 +10,9 @@ NAVIGATION_HEALTH_MIN_FIX_TYPE = 3
 NAVIGATION_HEALTH_MIN_SATELLITES = 6
 NAVIGATION_HEALTH_MAX_EPH = 250
 NAVIGATION_HEALTH_MAX_EPV = 400
+
+OBSTACLE_AVOIDANCE_TYPE = 2
+OBSTACLE_AVOIDANCE_MARGIN_METERS = 0.1
 
 FAILSAFE_RECOVERY_ENTRY_STRUCT = struct.Struct("<HHH")
 FAILSAFE_RECOVERY_COUNT_STRUCT = struct.Struct("<H")
@@ -242,4 +246,38 @@ def normalize_ardupilot_mission_sequence(
 
     return sequence - 1
 
+
+def verify_obstacle_avoidance_configuration(
+    connection: mavutil.mavfile,
+) -> None:
+    """Verify the required ArduPilot obstacle avoidance configuration."""
+
+    avoidance_type = read_parameter(
+        connection,
+        "OA_TYPE",
+    )
+
+    if avoidance_type != OBSTACLE_AVOIDANCE_TYPE:
+        raise RuntimeError(
+            "OA_TYPE verification failed: "
+            f"expected={OBSTACLE_AVOIDANCE_TYPE} "
+            f"actual={avoidance_type}"
+        )
+
+    avoidance_margin = read_parameter(
+        connection,
+        "OA_MARGIN_MAX",
+    )
+
+    if not (
+        abs(
+            avoidance_margin
+            - OBSTACLE_AVOIDANCE_MARGIN_METERS
+        ) <= 0.0001
+    ):
+        raise RuntimeError(
+            "OA_MARGIN_MAX verification failed: "
+            f"expected={OBSTACLE_AVOIDANCE_MARGIN_METERS} "
+            f"actual={avoidance_margin}"
+        )
 

@@ -21,6 +21,11 @@ from .actual_path_service import (
     update_actual_path,
 )
 
+from .geofence_service import (
+    initialize_geofence,
+    program_scheduled_geofence,
+)
+
 from app.config.constants import (
     DEFAULT_API_BASE_URL,
     DEFAULT_API_TIMEOUT_SECONDS,
@@ -89,6 +94,7 @@ from app.navproxy.fc_adapters.ardupilot_failsafe_recovery import (
 from app.navproxy.fc_adapters.ardupilot import (
     normalize_ardupilot_mission_sequence,
     expected_frame_class,
+    verify_obstacle_avoidance_configuration,
 )
 from app.navproxy.scheduled_mission_validator import (
     validate_programmed_scheduled_mission,
@@ -608,6 +614,8 @@ def _execute_flight_execution(
 
     cruise_speed_ft_s: float | None = None
 
+    geofence_programmed = False
+
     if NAVPROXY_FC_MODE == "mavlink":
         connection = connect_vehicle(
             connection_string,
@@ -641,16 +649,51 @@ def _execute_flight_execution(
                 ),
             )
 
+        fc_assertion_results = [
+            aircraft_type_assertion,
+        ]
+
+        if context.compiler_ir["mission"]["geofence_commands"]:
+            try:
+                verify_obstacle_avoidance_configuration(
+                    connection,
+                )
+
+                obstacle_avoidance_assertion = AssertionResult(
+                    command=constants.NAV_ASSERT_OBSTACLE_AVOIDANCE,
+                    passed=True,
+                    message=(
+                        "Obstacle avoidance configuration verified."
+                    ),
+                )
+
+            except (ValueError, RuntimeError) as error:
+                obstacle_avoidance_assertion = AssertionResult(
+                    command=constants.NAV_ASSERT_OBSTACLE_AVOIDANCE,
+                    passed=False,
+                    message=(
+                        "Obstacle avoidance verification failed: "
+                        f"{error}"
+                    ),
+                )
+
+            fc_assertion_results.append(
+                obstacle_avoidance_assertion,
+            )
+
         preflight_result = PreflightResult(
             flight_execution_uuid=preflight_result.flight_execution_uuid,
             status=(
                 constants.PreflightStatus.PASSED
-                if aircraft_type_assertion.passed
+                if all(
+                    assertion.passed
+                    for assertion in fc_assertion_results
+                )
                 else constants.PreflightStatus.FAILED
             ),
             assertion_results=(
                 *preflight_result.assertion_results,
-                aircraft_type_assertion,
+                *fc_assertion_results,
             ),
         )
 
@@ -675,32 +718,84 @@ def _execute_flight_execution(
             commanded_cruise_speed_ft_s
         )
 
-        program_scheduled_mission(
-            connection=connection,
-            compiler_ir=context.compiler_ir,
-        )
+        try:
+            initialize_geofence(connection)
 
-        verified_mission = validate_programmed_scheduled_mission(
-                               connection=connection,
-                               compiler_ir=context.compiler_ir,
-                           )
+            geofence_programmed = program_scheduled_geofence(
+                connection=connection,
+                compiler_ir=context.compiler_ir,
+            )
 
-        verified_route_ranges = build_verified_route_mission_ranges(
-            compiler_ir=context.compiler_ir,
-            verified_mission=verified_mission,
-        )
+            LOGGER.info(
+                "Scheduled geofence preparation: "
+                "execution=%s programmed=%s",
+                context.flight_execution_id,
+                geofence_programmed,
+            )
 
-        update_flight_execution_route_mission_ranges(
-            flight_execution_id=(
-                context.compiler_ir["flight_execution_id"]
-            ),
-            route_ranges=verified_route_ranges,
-        )
+            program_scheduled_mission(
+                connection=connection,
+                compiler_ir=context.compiler_ir,
+            )
 
-        program_failsafe_recovery_map(
-            connection=connection,
-            compiler_ir=context.compiler_ir,
-        )
+            verified_mission = validate_programmed_scheduled_mission(
+                connection=connection,
+                compiler_ir=context.compiler_ir,
+            )
+
+            verified_route_ranges = build_verified_route_mission_ranges(
+                compiler_ir=context.compiler_ir,
+                verified_mission=verified_mission,
+            )
+
+            update_flight_execution_route_mission_ranges(
+                flight_execution_id=(
+                    context.compiler_ir["flight_execution_id"]
+                ),
+                route_ranges=verified_route_ranges,
+            )
+
+            program_failsafe_recovery_map(
+                connection=connection,
+                compiler_ir=context.compiler_ir,
+            )
+
+        except Exception as error:
+            LOGGER.exception(
+                "Flight controller programming failed: execution=%s",
+                context.flight_execution_id,
+            )
+
+            try:
+                append_flight_log(
+                    context=context,
+                    lifecycle_phase="pre_flight",
+                    event_type="flight_controller_programming_failed",
+                    event_status="failed",
+                    message="Flight controller programming failed.",
+                    details={
+                        "failure_message": str(error),
+                    },
+                )
+            except Exception:
+                LOGGER.exception(
+                    "Failed to record programming failure"
+                )
+
+            try:
+                connection.close()
+            except Exception:
+                LOGGER.exception(
+                    "Failed to close MAVLink connection"
+                )
+
+            release_flight_execution(
+                context.flight_execution_id,
+            )
+
+            return FlightExecutionResult(
+                completed=False,
+            )
 
         wait_for_droneport_launch_authorization(
             flight_execution_id=context.flight_execution_id,

@@ -27,6 +27,11 @@ import requests
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from app.navproxy.geofence_service import (
+    build_geofence_commands,
+    collect_site_exclusions,
+)
+
 from app.config.constants import (
     DEFAULT_API_BASE_URL,
     DEFAULT_API_TIMEOUT_SECONDS,
@@ -2119,6 +2124,37 @@ def interpret_flight_execution(
         outbound_waypoint_count=outbound_waypoint_count,
     )
 
+    geofence_commands = []
+
+    if destination_type == "drop_address":
+        destination_site_id = flight_execution.get(
+            "destination_site_id"
+        )
+
+        if (
+            not isinstance(destination_site_id, str)
+            or not destination_site_id
+        ):
+            raise FlightExecutionCompileError(
+                "Drop Address Flight Execution is missing "
+                "destination_site_id."
+            )
+
+        try:
+            geofence_definition = collect_site_exclusions(
+                destination_site_id,
+            )
+
+            geofence_commands = build_geofence_commands(
+                geofence_definition,
+            )
+
+        except Exception as error:
+            raise FlightExecutionCompileError(
+                "Drop Address geofence compilation failed: "
+                f"{error}"
+            ) from error
+
     drop_address_excursion = None
 
     if destination_type == "drop_address":
@@ -2169,6 +2205,7 @@ def interpret_flight_execution(
             "failsafe_jump_map": failsafe_jump_map,
             "arrival_transition": arrival_transition,
             "mission_items": mission_items,
+            "geofence_commands": geofence_commands,
             "drop_address_excursion": drop_address_excursion,
         },
     }

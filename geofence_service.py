@@ -10,6 +10,9 @@ from app.config.constants import (
 
 from pymavlink import mavutil
 
+from .tooling.compile_geofence import compile_geofence_commands
+from .tooling.emit_geofence import emit_geofence
+
 from .tooling.upload_mission import (
     clear_existing_mission,
     upload_mission,
@@ -307,3 +310,33 @@ def program_geofence(
         "maximum_altitude_meters": verified_altitude_meters,
         "fence_type": verified_fence_type,
     }
+
+
+def program_scheduled_geofence(
+    *,
+    connection: mavutil.mavfile,
+    compiler_ir: dict[str, Any],
+) -> bool:
+    """Program the geofence required by a scheduled flight."""
+
+    geofence_commands = compiler_ir["mission"]["geofence_commands"]
+
+    if not geofence_commands:
+        return False
+
+    compiled_geofence_commands = compile_geofence_commands(
+        geofence_commands,
+    )
+
+    geofence_items = emit_geofence(
+        compiled_geofence_commands,
+    )
+
+    program_geofence(
+        connection=connection,
+        geofence_items=geofence_items,
+    )
+
+    enable_geofence(connection)
+
+    return True
