@@ -1,0 +1,46 @@
+profile_id: generic_relay
+profile_version: "1.0.0"
+
+peripheral_type: relay
+
+communication:
+  protocol: MAVLink
+  mechanism: flight_controller
+
+installation_parameters:
+  relay_number:
+    type: integer
+    required: true
+    minimum: 0
+
+operations:
+  activate:
+    parameters: {}
+    execution_mechanisms:
+      - MISSION_ITEM_INT
+      - COMMAND_LONG
+    command:
+      name: MAV_CMD_DO_SET_RELAY
+      parameters:
+        relay_number:
+          source: installation
+          parameter: relay_number
+        relay_state:
+          source: constant
+          value: 1
+
+  deactivate:
+    parameters: {}
+    execution_mechanisms:
+      - MISSION_ITEM_INT
+      - COMMAND_LONG
+    command:
+      name: MAV_CMD_DO_SET_RELAY
+      parameters:
+        relay_number:
+          source: installation
+          parameter: relay_number
+        relay_state:
+          source: constant
+          value: 0
+

@@ -1,0 +1,38 @@
+profile_id: generic_light
+profile_version: "1.0.0"
+
+peripheral_type: light
+
+communication:
+  protocol: MAVLink
+  mechanism: flight_controller
+
+installation_parameters:
+  channel:
+    type: integer
+    required: true
+    minimum: 0
+
+operations:
+  set_state:
+    parameters:
+      state:
+        type: integer
+        required: true
+        minimum: 0
+        maximum: 1
+
+    execution_mechanisms:
+      - MISSION_ITEM_INT
+      - COMMAND_LONG
+
+    command:
+      name: MAV_CMD_DO_SET_RELAY
+      parameters:
+        relay_number:
+          source: installation
+          parameter: channel
+        relay_state:
+          source: operation
+          parameter: state
+
