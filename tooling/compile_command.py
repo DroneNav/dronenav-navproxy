@@ -31,16 +31,28 @@ SUPPORTED_PARAMETER_TYPES = {
 
 SUPPORTED_EMISSION_MESSAGES = {
     "MISSION_ITEM_INT",
+    "COMMAND_LONG",
 }
 
 SUPPORTED_EMISSION_FIELDS = {
-    "param1",
-    "param2",
-    "param3",
-    "param4",
-    "x",
-    "y",
-    "z",
+    "MISSION_ITEM_INT": {
+        "param1",
+        "param2",
+        "param3",
+        "param4",
+        "x",
+        "y",
+        "z",
+    },
+    "COMMAND_LONG": {
+        "param1",
+        "param2",
+        "param3",
+        "param4",
+        "param5",
+        "param6",
+        "param7",
+    },
 }
 
 SUPPORTED_EMISSION_ENCODINGS = {
@@ -179,10 +191,42 @@ def validate_command_definition(
 
     command_ids.add(command_id)
 
+    emission = command_definition.get("emission")
+
     validate_command_emission(
         command_name=command_name,
-        emission=command_definition.get("emission"),
+        emission=emission,
     )
+
+    message = emission["message"]
+
+    alternate_emissions = command_definition.get(
+        "alternate_emissions", {}
+    )
+
+    if not isinstance(alternate_emissions, dict):
+        raise CommandMetadataError(
+            f"Command '{command_name}' alternate_emissions "
+            "must be a mapping."
+        )
+
+    for alternate_message, alternate_emission in alternate_emissions.items():
+        validate_command_emission(
+            command_name=command_name,
+            emission=alternate_emission,
+        )
+
+        if alternate_message != alternate_emission["message"]:
+            raise CommandMetadataError(
+                f"Command '{command_name}' alternate emission key "
+                f"'{alternate_message}' does not match its message."
+            )
+
+        if alternate_message == message:
+            raise CommandMetadataError(
+                f"Command '{command_name}' declares its default emission "
+                f"'{message}' as an alternate emission."
+            )
 
     parameters = command_definition.get("parameters", [])
 
@@ -198,11 +242,49 @@ def validate_command_definition(
     for parameter_definition in parameters:
         validate_parameter_definition(
             command_name=command_name,
+            message=message,
             parameter_definition=parameter_definition,
             parameter_names=parameter_names,
             parameter_positions=parameter_positions,
             emission_fields=emission_fields,
         )
+
+    for parameter_definition in parameters:
+        parameter_name = parameter_definition["name"]
+
+        parameter_alternates = parameter_definition.get(
+            "alternate_emissions", {}
+        )
+
+        if not isinstance(parameter_alternates, dict):
+            raise CommandMetadataError(
+                f"Parameter '{parameter_name}' in command "
+                f"'{command_name}' alternate_emissions must be a mapping."
+            )
+
+        for alternate_message in parameter_alternates:
+            if alternate_message not in alternate_emissions:
+                raise CommandMetadataError(
+                    f"Parameter '{parameter_name}' in command "
+                    f"'{command_name}' declares an unsupported alternate "
+                    f"emission '{alternate_message}'."
+                )
+
+    for alternate_message in alternate_emissions:
+        alternate_fields: set[str] = set()
+
+        for parameter_definition in parameters:
+            validate_parameter_emission(
+                command_name=command_name,
+                message=alternate_message,
+                parameter_name=parameter_definition["name"],
+                parameter_type=parameter_definition["type"],
+                emission=resolve_parameter_emission(
+                    parameter_definition=parameter_definition,
+                    emission_message=alternate_message,
+                ),
+                emission_fields=alternate_fields,
+            )
 
 
 def validate_command_emission(
@@ -218,7 +300,6 @@ def validate_command_emission(
         )
 
     message = emission.get("message")
-    frame = emission.get("frame")
 
     if message not in SUPPORTED_EMISSION_MESSAGES:
         raise CommandMetadataError(
@@ -226,16 +307,20 @@ def validate_command_emission(
             f"'{message}'."
         )
 
-    if frame not in SUPPORTED_MAVLINK_FRAMES:
-        raise CommandMetadataError(
-            f"Command '{command_name}' has unsupported emission frame "
-            f"'{frame}'."
-        )
+    allowed_keys = {"message"}
 
-    unknown_keys = set(emission) - {
-        "message",
-        "frame",
-    }
+    if message == "MISSION_ITEM_INT":
+        frame = emission.get("frame")
+
+        if frame not in SUPPORTED_MAVLINK_FRAMES:
+            raise CommandMetadataError(
+                f"Command '{command_name}' has unsupported emission frame "
+                f"'{frame}'."
+            )
+
+        allowed_keys.add("frame")
+
+    unknown_keys = set(emission) - allowed_keys
 
     if unknown_keys:
         unknown_list = ", ".join(sorted(unknown_keys))
@@ -248,6 +333,7 @@ def validate_command_emission(
 def validate_parameter_definition(
     *,
     command_name: str,
+    message: str,
     parameter_definition: Any,
     parameter_names: set[str],
     parameter_positions: set[int],
@@ -334,6 +420,7 @@ def validate_parameter_definition(
 
     validate_parameter_emission(
         command_name=command_name,
+        message=message,
         parameter_name=name,
         parameter_type=parameter_type,
         emission=parameter_definition.get("emit"),
@@ -389,6 +476,7 @@ def validate_numeric_limit(
 def validate_parameter_emission(
     *,
     command_name: str,
+    message: str,
     parameter_name: str,
     parameter_type: str,
     emission: Any,
@@ -405,7 +493,7 @@ def validate_parameter_emission(
     field = emission.get("field")
     encoding = emission.get("encoding")
 
-    if field not in SUPPORTED_EMISSION_FIELDS:
+    if field not in SUPPORTED_EMISSION_FIELDS[message]:
         raise CommandMetadataError(
             f"Parameter '{parameter_name}' in command '{command_name}' maps "
             f"to unsupported emission field '{field}'."
@@ -425,6 +513,7 @@ def validate_parameter_emission(
 
     validate_encoding_compatibility(
         command_name=command_name,
+        message=message,
         parameter_name=parameter_name,
         parameter_type=parameter_type,
         field=field,
@@ -449,6 +538,7 @@ def validate_parameter_emission(
 def validate_encoding_compatibility(
     *,
     command_name: str,
+    message: str,
     parameter_name: str,
     parameter_type: str,
     field: str,
@@ -475,7 +565,10 @@ def validate_encoding_compatibility(
             "'degree_e7' encoding but does not map to field 'x' or 'y'."
         )
 
-    if field in {"param1", "param2", "param3", "param4", "z"}:
+    if (
+        message == "COMMAND_LONG"
+        or field in {"param1", "param2", "param3", "param4", "z"}
+    ):
         if encoding != "float":
             raise CommandMetadataError(
                 f"Emission field '{field}' in command '{command_name}' "
@@ -483,12 +576,63 @@ def validate_encoding_compatibility(
             )
 
 
+def resolve_command_emission(
+    *,
+    command_name: str,
+    command_definition: dict[str, Any],
+    emission_message: str | None,
+) -> dict[str, Any]:
+    """Resolve the requested native command emission mechanism."""
+
+    default_emission = command_definition["emission"]
+
+    if (
+        emission_message is None
+        or emission_message == default_emission["message"]
+    ):
+        return default_emission
+
+    alternate_emissions = command_definition.get(
+        "alternate_emissions", {}
+    )
+
+    if emission_message not in alternate_emissions:
+        raise CommandValidationError(
+            f"Command '{command_name}' does not support emission "
+            f"message '{emission_message}'."
+        )
+
+    return alternate_emissions[emission_message]
+
+
+def resolve_parameter_emission(
+    *,
+    parameter_definition: dict[str, Any],
+    emission_message: str,
+) -> dict[str, Any]:
+    """Resolve the native emission mapping for one parameter."""
+
+    alternate_emissions = parameter_definition.get(
+        "alternate_emissions", {}
+    )
+
+    return alternate_emissions.get(
+        emission_message,
+        parameter_definition["emit"],
+    )
+
+
 def compile_command(
     metadata: dict[str, Any],
     command_instance: dict[str, Any],
+    *,
+    emission_message: str | None = None,
 ) -> dict[str, Any]:
     """
     Validate a command instance and produce an ordered command record.
+
+    If emission_message is None, use the command's default emission
+    mechanism. Otherwise, use the requested supported emission mechanism.
 
     The compiled record preserves the command and parameter emission metadata
     required by a later native emitter.
@@ -519,6 +663,14 @@ def compile_command(
 
     command_definition = commands[command_name]
     parameter_definitions = command_definition.get("parameters", [])
+
+    selected_emission = resolve_command_emission(
+        command_name=command_name,
+        command_definition=command_definition,
+        emission_message=emission_message,
+    )
+
+    selected_message = selected_emission["message"]
 
     known_parameter_names = {
         parameter["name"]
@@ -568,7 +720,12 @@ def compile_command(
                 "name": parameter_name,
                 "type": parameter_definition["type"],
                 "value": value,
-                "emit": dict(parameter_definition["emit"]),
+                "emit": dict(
+                    resolve_parameter_emission(
+                        parameter_definition=parameter_definition,
+                        emission_message=selected_message,
+                    )
+                ),
             }
         )
 
@@ -577,7 +734,7 @@ def compile_command(
         "platform": metadata["platform"],
         "command": command_name,
         "command_id": command_definition["id"],
-        "emission": dict(command_definition["emission"]),
+        "emission": dict(selected_emission),
         "parameters": compiled_parameters,
     }
 

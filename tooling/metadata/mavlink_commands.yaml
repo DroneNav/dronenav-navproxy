@@ -604,3 +604,31 @@ commands:
           field: z
           encoding: float
 
+  MAV_CMD_DO_SET_RELAY:
+    id: 181
+    emission:
+      message: MISSION_ITEM_INT
+      frame: MAV_FRAME_MISSION
+    alternate_emissions:
+      COMMAND_LONG:
+        message: COMMAND_LONG
+    parameters:
+      - name: relay_number
+        position: 1
+        type: integer
+        required: true
+        minimum: 0
+        emit:
+          field: param1
+          encoding: float
+
+      - name: relay_state
+        position: 2
+        type: integer
+        required: true
+        minimum: 0
+        maximum: 1
+        emit:
+          field: param2
+          encoding: float
+
