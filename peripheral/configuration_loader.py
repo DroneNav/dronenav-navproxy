@@ -92,10 +92,17 @@ def build_registry_entry(
     profile = None
     installation_parameters = record["installation_parameters"]
 
+    safety_critical = record.get("safety_critical")
+
     configuration_status = ConfigurationStatus.INVALID
     diagnostic_message = None
 
     try:
+        if not isinstance(safety_critical, bool):
+            raise ValueError(
+                "safety_critical must be a boolean."
+            )
+
         profile, installation_parameters = (
             resolve_installation_configuration(record)
         )
@@ -115,6 +122,11 @@ def build_registry_entry(
         profile_version=record["profile_version"],
         installation_parameters=freeze_configuration(
             installation_parameters
+        ),
+        safety_critical=(
+            safety_critical
+            if isinstance(safety_critical, bool)
+            else True
         ),
         operational_status=record["operational_status"],
         profile=freeze_configuration(profile),

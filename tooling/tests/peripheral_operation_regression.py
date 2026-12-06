@@ -42,6 +42,7 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
                     "installation_parameters": {
                         "relay_number": 0,
                     },
+                    "safety_critical": False,
                     "operational_status": "active",
                 },
             ],
@@ -546,7 +547,10 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
         self.assertIsNone(record.transmitted_at)
 
 
-    def configure_message_profile(self):
+    def configure_message_profile(
+        self,
+        completion_mechanism="acknowledgment",
+    ):
         profile = resolve_profile(
             "generic_relay",
             "1.0.0",
@@ -583,6 +587,28 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
                 },
             },
         }
+
+        if completion_mechanism != "acknowledgment":
+            runtime = profile["operations"]["activate"]["runtime"]
+
+            runtime["completion"] = {
+                "mechanism": completion_mechanism,
+                "evidence": {
+                    "message_type": "TEST_COMPLETION",
+                    "match": {
+                        "instance": {
+                            "source": "installation",
+                            "parameter": "relay_number",
+                        },
+                        "state": {
+                            "source": "constant",
+                            "value": 1,
+                        },
+                    },
+                },
+            }
+
+            runtime["completion_timeout_seconds"] = 15
 
         profile_patcher = patch(
             "app.navproxy.peripheral.configuration_loader."
@@ -631,6 +657,101 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
         return self.manager.get_peripheral_status(
             "test-peripheral"
         )
+
+    def test_safety_critical_without_verification_rejected(self):
+        self.mock_get_peripherals.return_value[0][
+            "safety_critical"
+        ] = True
+
+        self.start_connected_manager()
+
+        self.assertEqual(
+            self.get_peripheral_status().verification_status,
+            VerificationStatus.NOT_SUPPORTED,
+        )
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        record = self.wait_for_operation_processing(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.REJECTED,
+        )
+
+        self.assertIn(
+            "Safety Critical peripheral requires positive verification",
+            record.diagnostic_message,
+        )
+
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.transmitted_at)
+        self.assertEqual(record.attempt_count, 0)
+
+
+    def test_safety_critical_unknown_verification_rejected(self):
+        self.mock_get_peripherals.return_value[0][
+            "safety_critical"
+        ] = True
+
+        self.configure_message_profile(
+            completion_mechanism="reported_state",
+        )
+
+        self.start_connected_manager()
+
+        self.connection.recv_match.return_value = (
+            self.build_message(
+                "TEST_DISCOVERY",
+                instance=0,
+            )
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().availability_status
+                == AvailabilityStatus.AVAILABLE
+            )
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_heartbeat()
+        )
+
+        self.assertEqual(
+            self.get_peripheral_status().verification_status,
+            VerificationStatus.UNKNOWN,
+        )
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        record = self.wait_for_operation_processing(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.REJECTED,
+        )
+
+        self.assertIn(
+            "Peripheral verification requirements are not satisfied",
+            record.diagnostic_message,
+        )
+
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.transmitted_at)
+        self.assertEqual(record.attempt_count, 0)
 
 
     def test_unknown_availability_rejected(self):
@@ -766,6 +887,107 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
         self.assertIsNone(record.diagnostic_message)
         self.assertIsNone(record.transmitted_at)
 
+    def verify_safety_critical_completion_policy(
+        self,
+        completion_mechanism,
+        expected_status,
+    ):
+        self.mock_get_peripherals.return_value[0][
+            "safety_critical"
+        ] = True
+
+        self.configure_message_profile(
+            completion_mechanism=completion_mechanism,
+        )
+
+        self.start_connected_manager()
+
+        self.connection.recv_match.return_value = (
+            self.build_message(
+                "TEST_DISCOVERY",
+                instance=0,
+            )
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().availability_status
+                == AvailabilityStatus.AVAILABLE
+            )
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_message(
+                "TEST_VERIFICATION",
+                instance=0,
+                verified=1,
+            )
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().verification_status
+                == VerificationStatus.VERIFIED
+            )
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_heartbeat()
+        )
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        record = self.wait_for_operation_processing(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            expected_status,
+            record.diagnostic_message,
+        )
+
+        self.assertIsNone(record.transmitted_at)
+        self.assertEqual(record.attempt_count, 0)
+
+        if expected_status == OperationStatus.REJECTED:
+            self.assertIn(
+                "Safety Critical operation requires independent "
+                "completion evidence",
+                record.diagnostic_message,
+            )
+
+            self.assertIsNotNone(record.finished_at)
+
+        else:
+            self.assertIsNone(record.diagnostic_message)
+            self.assertIsNone(record.finished_at)
+
+
+    def test_safety_critical_acknowledgment_rejected(self):
+        self.verify_safety_critical_completion_policy(
+            "acknowledgment",
+            OperationStatus.REJECTED,
+        )
+
+
+    def test_safety_critical_reported_state_accepted(self):
+        self.verify_safety_critical_completion_policy(
+            "reported_state",
+            OperationStatus.QUEUED,
+        )
+
+
+    def test_safety_critical_event_accepted(self):
+        self.verify_safety_critical_completion_policy(
+            "event",
+            OperationStatus.QUEUED,
+        )
+
 
     def test_unavailable_peripheral_after_recovery(self):
         self.configure_message_profile()
@@ -826,7 +1048,13 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
 
 
     def test_unverified_peripheral_after_recovery(self):
-        self.configure_message_profile()
+        self.mock_get_peripherals.return_value[0][
+            "safety_critical"
+        ] = True
+
+        self.configure_message_profile(
+            completion_mechanism="reported_state",
+        )
         self.start_connected_manager()
 
         self.connection.recv_match.return_value = (

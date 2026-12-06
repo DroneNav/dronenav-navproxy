@@ -35,6 +35,7 @@ class PeripheralCommunicationRegressionTests(unittest.TestCase):
                     "installation_parameters": {
                         "relay_number": 0,
                     },
+                    "safety_critical": False,
                     "operational_status": "active",
                 },
             ],

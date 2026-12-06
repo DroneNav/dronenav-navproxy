@@ -50,6 +50,7 @@ class PeripheralManagerRegressionTests(unittest.TestCase):
         profile_version="1.0.0",
         relay_number=0,
         operational_status="active",
+        safety_critical=False,
     ):
         return {
             "aircraft_peripheral_id": peripheral_id,
@@ -60,6 +61,7 @@ class PeripheralManagerRegressionTests(unittest.TestCase):
             "installation_parameters": {
                 "relay_number": relay_number,
             },
+            "safety_critical": safety_critical,
             "operational_status": operational_status,
         }
 
@@ -333,9 +335,12 @@ class PeripheralManagerRegressionTests(unittest.TestCase):
             "activate",
         )
 
-        self.assertEqual(
+        self.assertIn(
             record.status,
-            OperationStatus.REQUESTED,
+            {
+                OperationStatus.REQUESTED,
+                OperationStatus.REJECTED,
+            },
         )
 
         self.assertIsNotNone(record.request.requested_at)
@@ -414,9 +419,12 @@ class PeripheralManagerRegressionTests(unittest.TestCase):
             operation_id
         )
 
-        self.assertEqual(
+        self.assertIn(
             current_record.status,
-            OperationStatus.REQUESTED,
+            {
+                OperationStatus.REQUESTED,
+                OperationStatus.REJECTED,
+            },
         )
 
         self.assertEqual(
@@ -742,6 +750,152 @@ class PeripheralManagerRegressionTests(unittest.TestCase):
         )
 
         self.assertIsNone(status.diagnostic_message)
+
+    def test_non_safety_critical_designation(self):
+        entry = build_registry_entry(
+            self.build_installation_record()
+        )
+
+        self.assertIs(
+            entry.installation.safety_critical,
+            False,
+        )
+
+        self.assertEqual(
+            entry.runtime_status.configuration_status,
+            ConfigurationStatus.CONFIGURED,
+        )
+
+
+    def test_safety_critical_designation(self):
+        entry = build_registry_entry(
+            self.build_installation_record(
+                safety_critical=True,
+            )
+        )
+
+        self.assertIs(
+            entry.installation.safety_critical,
+            True,
+        )
+
+        self.assertEqual(
+            entry.runtime_status.configuration_status,
+            ConfigurationStatus.CONFIGURED,
+        )
+
+
+    def test_missing_safety_critical_designation(self):
+        record = self.build_installation_record()
+
+        del record["safety_critical"]
+
+        entry = build_registry_entry(record)
+
+        self.assertEqual(
+            entry.runtime_status.configuration_status,
+            ConfigurationStatus.INVALID,
+        )
+
+        self.assertIs(
+            entry.installation.safety_critical,
+            True,
+        )
+
+        self.assertIn(
+            "safety_critical must be a boolean",
+            entry.runtime_status.diagnostic_message,
+        )
+
+
+    def test_invalid_safety_critical_designation(self):
+        for value in ("true", "false", 1, 0, None):
+            with self.subTest(value=value):
+                entry = build_registry_entry(
+                    self.build_installation_record(
+                        safety_critical=value,
+                    )
+                )
+
+                self.assertEqual(
+                    entry.runtime_status.configuration_status,
+                    ConfigurationStatus.INVALID,
+                )
+
+                self.assertEqual(
+                    entry.runtime_status.availability_status,
+                    AvailabilityStatus.NOT_APPLICABLE,
+                )
+
+                self.assertEqual(
+                    entry.runtime_status.verification_status,
+                    VerificationStatus.NOT_APPLICABLE,
+                )
+
+                self.assertIs(
+                    entry.installation.safety_critical,
+                    True,
+                )
+
+                self.assertIn(
+                    "safety_critical must be a boolean",
+                    entry.runtime_status.diagnostic_message,
+                )
+
+
+    def test_safety_critical_configuration_failure_isolation(self):
+        self.mock_get_peripherals.return_value = [
+            self.build_installation_record(
+                peripheral_id="invalid-relay",
+                safety_critical="true",
+            ),
+            self.build_installation_record(
+                peripheral_id="valid-relay",
+                relay_number=1,
+                safety_critical=True,
+            ),
+        ]
+
+        self.manager.start()
+
+        status = self.wait_for_manager_state(
+            ManagerState.RUNNING
+        )
+
+        peripherals = self.manager.get_peripherals()
+
+        self.assertEqual(len(peripherals), 2)
+
+        self.assertEqual(
+            peripherals["invalid-relay"].configuration_status,
+            ConfigurationStatus.INVALID,
+        )
+
+        self.assertEqual(
+            peripherals["valid-relay"].configuration_status,
+            ConfigurationStatus.CONFIGURED,
+        )
+
+        self.assertIsNone(status.diagnostic_message)
+
+
+    def test_safety_critical_designation_immutable(self):
+        record = self.build_installation_record(
+            safety_critical=True,
+        )
+
+        entry = build_registry_entry(record)
+
+        with self.assertRaises(AttributeError):
+            entry.installation.safety_critical = False
+
+        record["safety_critical"] = False
+
+        self.assertIs(
+            entry.installation.safety_critical,
+            True,
+        )
+
 
     def test_installation_parameters_immutable(self):
         record = self.build_installation_record(

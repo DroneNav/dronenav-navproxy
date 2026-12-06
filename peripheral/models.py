@@ -26,6 +26,7 @@ class PeripheralInstallation:
     profile_id: str
     profile_version: str
     installation_parameters: Mapping[str, Any]
+    safety_critical: bool
     operational_status: str
     profile: Mapping[str, Any] | None
 

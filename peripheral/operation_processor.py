@@ -72,6 +72,15 @@ def validate_peripheral_eligibility(
             "Peripheral verification requirements are not satisfied."
         )
 
+    if (
+        installation.safety_critical
+        and runtime_status.verification_status
+        != VerificationStatus.VERIFIED
+    ):
+        raise PeripheralOperationValidationError(
+            "Safety Critical peripheral requires positive verification."
+        )
+
 
 def prepare_operation(
     *,
@@ -100,6 +109,16 @@ def prepare_operation(
     if "runtime" not in operation:
         raise PeripheralOperationValidationError(
             "Peripheral operation has no runtime policy."
+        )
+
+    if (
+        entry.installation.safety_critical
+        and operation["runtime"]["completion"]["mechanism"]
+        not in {"reported_state", "event"}
+    ):
+        raise PeripheralOperationValidationError(
+            "Safety Critical operation requires independent "
+            "completion evidence."
         )
 
     validated_parameters = validate_parameter_values(
