@@ -7,6 +7,12 @@ communication:
   protocol: MAVLink
   mechanism: flight_controller
 
+discovery:
+  mechanism: communication_interface
+
+verification:
+  mechanism: none
+
 installation_parameters:
   relay_number:
     type: integer
@@ -28,6 +34,15 @@ operations:
         relay_state:
           source: constant
           value: 1
+    runtime:
+      completion:
+        mechanism: acknowledgment
+      acknowledgment_timeout_seconds: 5
+      retry:
+        maximum_retries: 0
+      incompatible_operations:
+        - activate
+        - deactivate
 
   deactivate:
     parameters: {}
@@ -43,4 +58,14 @@ operations:
         relay_state:
           source: constant
           value: 0
+    runtime:
+      completion:
+        mechanism: acknowledgment
+      acknowledgment_timeout_seconds: 5
+      retry:
+        maximum_retries: 0
+      incompatible_operations:
+        - activate
+        - deactivate
+
 

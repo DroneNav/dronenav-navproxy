@@ -10,6 +10,11 @@ from app.navproxy.tooling.compile_command import (
     validate_metadata,
 )
 
+from app.navproxy.peripheral.runtime_policy_validator import (
+    validate_discovery,
+    validate_verification,
+    validate_runtime_policy,
+)
 
 SUPPORTED_COMMUNICATION_PROTOCOLS = {
     "MAVLink",
@@ -594,7 +599,7 @@ def validate_operation_definitions(
                 "execution_mechanisms",
                 "command",
             },
-            optional_fields=set(),
+            optional_fields={"runtime"},
             context=context,
         )
 
@@ -602,6 +607,15 @@ def validate_operation_definitions(
             operation["parameters"],
             f"{context} parameters",
         )
+
+        if "runtime" in operation:
+            validate_runtime_policy(
+                operation["runtime"],
+                set(operations),
+                installation_definitions,
+                operation["parameters"],
+                context,
+            )
 
         validate_execution_mechanisms(
             operation["execution_mechanisms"],
@@ -667,7 +681,10 @@ def validate_profile(
             "installation_parameters",
             "operations",
         },
-        optional_fields=set(),
+        optional_fields={
+            "discovery",
+            "verification",
+        },
         context=context,
     )
 
@@ -689,6 +706,18 @@ def validate_profile(
         profile["installation_parameters"],
         "Peripheral installation",
     )
+
+    if "discovery" in profile:
+        validate_discovery(
+            profile["discovery"],
+            profile["installation_parameters"],
+        )
+
+    if "verification" in profile:
+        validate_verification(
+            profile["verification"],
+            profile["installation_parameters"],
+        )
 
     validate_operation_definitions(
         operations=profile["operations"],
