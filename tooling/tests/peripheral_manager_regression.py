@@ -130,6 +130,81 @@ class PeripheralManagerRegressionTests(unittest.TestCase):
         self.assertIsNotNone(status.stopped_at)
 
 
+    def test_unexpected_shutdown_failure(self):
+        self.manager.start()
+
+        self.wait_for_manager_state(
+            ManagerState.RUNNING
+        )
+
+        with patch.object(
+            self.manager,
+            "_shutdown_communication",
+            side_effect=RuntimeError(
+                "Simulated unexpected shutdown failure."
+            ),
+        ) as mock_shutdown:
+            self.manager.stop()
+
+        status = self.manager.get_status()
+
+        self.assertEqual(
+            status.manager_state,
+            ManagerState.FAILED,
+        )
+
+        self.assertIsNotNone(status.started_at)
+        self.assertIsNotNone(status.stopped_at)
+
+        self.assertEqual(
+            status.diagnostic_message,
+            "Peripheral Manager cleanup error: "
+            "RuntimeError: Simulated unexpected shutdown failure.",
+        )
+
+        mock_shutdown.assert_called_once()
+
+
+    def test_worker_failure_with_shutdown_failure(self):
+        with patch.object(
+            self.manager,
+            "_process_communication",
+            side_effect=RuntimeError(
+                "Simulated worker failure."
+            ),
+        ), patch.object(
+            self.manager,
+            "_shutdown_communication",
+            side_effect=RuntimeError(
+                "Simulated secondary shutdown failure."
+            ),
+        ) as mock_shutdown:
+            self.manager.start()
+
+            self.wait_for_manager_state(
+                ManagerState.FAILED
+            )
+
+            self.manager.stop()
+
+        status = self.manager.get_status()
+
+        self.assertEqual(
+            status.manager_state,
+            ManagerState.FAILED,
+        )
+
+        self.assertIsNotNone(status.started_at)
+        self.assertIsNotNone(status.stopped_at)
+
+        self.assertEqual(
+            status.diagnostic_message,
+            "Simulated worker failure.",
+        )
+
+        mock_shutdown.assert_called_once()
+
+
     def test_stop_before_start(self):
         self.manager.stop()
 

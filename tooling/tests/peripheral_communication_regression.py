@@ -152,6 +152,65 @@ class PeripheralCommunicationRegressionTests(unittest.TestCase):
         )
 
 
+    def test_unexpected_communication_close_failure(self):
+        self.connection.recv_match.return_value = (
+            self.build_heartbeat()
+        )
+
+        self.manager.start()
+
+        self.wait_for_communication_state(
+            CommunicationState.CONNECTED
+        )
+
+        self.connection.close.side_effect = RuntimeError(
+            "Simulated communication close failure."
+        )
+
+        self.manager.stop()
+
+        status = self.manager.get_status()
+
+        self.assertEqual(
+            status.manager_state,
+            ManagerState.FAILED,
+        )
+
+        self.assertEqual(
+            status.communication_state,
+            CommunicationState.DISCONNECTED,
+        )
+
+        self.assertIsNotNone(status.started_at)
+        self.assertIsNotNone(status.stopped_at)
+        self.assertIsNotNone(status.last_disconnection_at)
+
+        expected_diagnostic = (
+            "Peripheral communication cleanup error: "
+            "RuntimeError: Simulated communication close failure."
+        )
+
+        self.assertEqual(
+            status.diagnostic_message,
+            expected_diagnostic,
+        )
+
+        self.assertEqual(
+            status.communication_diagnostic_message,
+            expected_diagnostic,
+        )
+
+        self.assertIsNone(
+            self.manager._connection_opened_at
+        )
+
+        self.assertIsNone(
+            self.manager._last_heartbeat_monotonic
+        )
+
+        self.connection.close.assert_called_once()
+
+
     def test_connection_configuration(self):
         self.connection.recv_match.return_value = (
             self.build_heartbeat()

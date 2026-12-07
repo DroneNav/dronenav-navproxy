@@ -1335,10 +1335,19 @@ class PeripheralManager:
             try:
                 self._communication.close()
 
-            except OSError as exc:
+            except Exception as exc:
                 diagnostic_message = (
-                    f"Peripheral communication cleanup error: {exc}"
+                    "Peripheral communication cleanup error: "
+                    f"{type(exc).__name__}: {exc}"
                 )
+
+                with self._state_lock:
+                    self._status.manager_state = ManagerState.FAILED
+
+                    if self._status.diagnostic_message is None:
+                        self._status.diagnostic_message = (
+                            diagnostic_message
+                        )
 
         self._connection_opened_at = None
         self._last_heartbeat_monotonic = None
@@ -2106,15 +2115,27 @@ class PeripheralManager:
                 self._status.diagnostic_message = str(exc)
 
         finally:
-            self._shutdown_communication()
+            try:
+                self._shutdown_communication()
 
-            with self._state_lock:
-                if self._status.manager_state != ManagerState.FAILED:
-                    self._status.manager_state = ManagerState.STOPPED
+            except Exception as exc:
+                with self._state_lock:
+                    self._status.manager_state = ManagerState.FAILED
 
-                self._status.stopped_at = datetime.now(
-                    timezone.utc
-                )
+                    if self._status.diagnostic_message is None:
+                        self._status.diagnostic_message = (
+                            "Peripheral Manager cleanup error: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+
+            finally:
+                with self._state_lock:
+                    if self._status.manager_state != ManagerState.FAILED:
+                        self._status.manager_state = ManagerState.STOPPED
+
+                    self._status.stopped_at = datetime.now(
+                        timezone.utc
+                    )
 
 
     def get_status(self) -> PeripheralManagerRuntimeStatus:
