@@ -9,6 +9,11 @@ from pymavlink import mavutil
 
 from app.navproxy.peripheral.manager import PeripheralManager
 
+from app.navproxy.peripheral.transport_writer import (
+    PeripheralTransportUnavailableError,
+    PeripheralTransmissionUncertainError,
+)
+
 from app.navproxy.peripheral.acknowledgment import (
     AcknowledgmentCorrelationKey,
 )
@@ -958,9 +963,39 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
         self.assertIsNone(record.transmitted_at)
 
 
+    def configure_retry_profile(
+        self,
+        maximum_retries=2,
+        interval_seconds=1.0,
+        allow_indeterminate_retry=False,
+    ):
+        """Configure a relay profile with an explicit retry policy."""
+
+        profile = resolve_profile(
+            "generic_relay",
+            "1.0.0",
+        )
+
+        profile["operations"]["activate"]["runtime"]["retry"] = {
+            "maximum_retries": maximum_retries,
+            "interval_seconds": interval_seconds,
+            "allow_indeterminate_retry": allow_indeterminate_retry,
+        }
+
+        profile_patcher = patch(
+            "app.navproxy.peripheral.configuration_loader."
+            "get_peripheral_profile",
+            return_value=profile,
+        )
+
+        profile_patcher.start()
+        self.addCleanup(profile_patcher.stop)
+
+
     def configure_message_profile(
         self,
         completion_mechanism="acknowledgment",
+        retry_policy=None,
     ):
         profile = resolve_profile(
             "generic_relay",
@@ -999,9 +1034,9 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
             },
         }
 
-        if completion_mechanism != "acknowledgment":
-            runtime = profile["operations"]["activate"]["runtime"]
+        runtime = profile["operations"]["activate"]["runtime"]
 
+        if completion_mechanism != "acknowledgment":
             runtime["completion"] = {
                 "mechanism": completion_mechanism,
                 "evidence": {
@@ -1020,6 +1055,9 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
             }
 
             runtime["completion_timeout_seconds"] = 15
+
+        if retry_policy is not None:
+            runtime["retry"] = retry_policy
 
         profile_patcher = patch(
             "app.navproxy.peripheral.configuration_loader."
@@ -1299,6 +1337,284 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
         self.assertIsNotNone(record.transmitted_at)
 
 
+    def start_safety_critical_retry_manager(self):
+        self.mock_get_peripherals.return_value[0][
+            "safety_critical"
+        ] = True
+
+        self.configure_message_profile(
+            completion_mechanism="reported_state",
+            retry_policy={
+                "maximum_retries": 2,
+                "interval_seconds": 1.0,
+                "allow_indeterminate_retry": True,
+            },
+        )
+
+        self.start_connected_manager()
+
+        self.connection.recv_match.return_value = (
+            self.build_message(
+                "TEST_DISCOVERY",
+                instance=0,
+            )
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().availability_status
+                == AvailabilityStatus.AVAILABLE
+            )
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_message(
+                "TEST_VERIFICATION",
+                instance=0,
+                verified=1,
+            )
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().verification_status
+                == VerificationStatus.VERIFIED
+            )
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_heartbeat()
+        )
+
+
+    def test_safety_critical_definitive_retry(self):
+        self.start_safety_critical_retry_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.RETRY_PENDING,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+
+        self.wait_until(
+            lambda: (
+                self.manager.get_operation_status(
+                    operation_id
+                ).status == OperationStatus.TRANSMITTED
+                and self.manager.get_operation_status(
+                    operation_id
+                ).attempt_count == 2
+            )
+        )
+
+        self.acknowledge_relay_operation()
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.ACKNOWLEDGED,
+        )
+
+        self.assertIsNone(record.completed_at)
+        self.assertIsNone(record.finished_at)
+
+        self.connection.recv_match.return_value = (
+            self.build_message(
+                "TEST_COMPLETION",
+                instance=0,
+                state=1,
+            )
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.COMPLETED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(record.attempt_count, 2)
+        self.assertIsNotNone(record.completed_at)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.diagnostic_message)
+
+        self.assertEqual(
+            self.mock_transmit_command.call_count,
+            2,
+        )
+
+
+    def test_safety_critical_indeterminate_retry_prohibited(self):
+        self.start_safety_critical_retry_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        maximum_retries, interval_seconds, allow_indeterminate = (
+            self.manager._resolve_retry_policy(
+                self.manager.get_operation_status(
+                    operation_id
+                ).request
+            )
+        )
+
+        self.assertEqual(maximum_retries, 2)
+        self.assertEqual(interval_seconds, 1.0)
+        self.assertFalse(allow_indeterminate)
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_FAILED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.INDETERMINATE,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.acknowledged_at)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.completed_at)
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        key = AcknowledgmentCorrelationKey(1, 1, 181)
+
+        self.assertTrue(
+            self.manager._acknowledgment_registry.is_quarantined(
+                key
+            )
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_contradictory_completion_evidence_not_retried(self):
+        self.start_safety_critical_retry_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.manager._process_completion_evidence(
+            self.build_message(
+                "TEST_COMPLETION",
+                instance=0,
+                state=1,
+            )
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.TRANSMITTED,
+        )
+
+        self.assertIsNone(record.completed_at)
+
+        self.assertIn(
+            operation_id,
+            self.manager._observed_completion_evidence,
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.INDETERMINATE,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.acknowledged_at)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.completed_at)
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._observed_completion_evidence,
+        )
+
+        self.assertIn(
+            operation_id,
+            self.manager._quarantined_completion_evidence,
+        )
+
+        key = AcknowledgmentCorrelationKey(1, 1, 181)
+
+        self.assertTrue(
+            self.manager._acknowledgment_registry.is_quarantined(
+                key
+            )
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
     def verify_safety_critical_completion_policy(
         self,
         completion_mechanism,
@@ -1571,6 +1887,1563 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
         )
 
 
+    def test_pending_retry_cancelled_on_communication_loss(self):
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=10.0,
+            allow_indeterminate_retry=True,
+        )
+
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.RETRY_PENDING,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+
+        self.assertIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        retry_deadline = (
+            self.manager._retry_deadlines[operation_id]
+        )
+
+        self.connection.recv_match.return_value = None
+
+        self.wait_for_communication_state(
+            CommunicationState.RECONNECTING
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.FAILED,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.completed_at)
+
+        self.assertIn(
+            "Retry cancelled:",
+            record.diagnostic_message,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._prepared_commands,
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_heartbeat()
+        )
+
+        self.wait_for_communication_state(
+            CommunicationState.CONNECTED
+        )
+
+        sleep(
+            max(0.0, retry_deadline - monotonic()) + 0.3
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.FAILED,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._prepared_commands,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_communication_loss_during_retry_dispatch(self):
+        installations = self.mock_get_peripherals.return_value
+
+        second_installation = dict(installations[0])
+
+        second_installation.update(
+            aircraft_peripheral_id="second-peripheral",
+            peripheral_name="Second Relay",
+            installation_parameters={
+                "relay_number": 1,
+            },
+        )
+
+        installations.append(second_installation)
+
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=60.0,
+        )
+
+        self.start_connected_manager()
+
+        operation_ids = []
+
+        for peripheral_id in (
+            "test-peripheral",
+            "second-peripheral",
+        ):
+            operation_id = self.manager.submit_operation(
+                aircraft_peripheral_id=peripheral_id,
+                operation_name="activate",
+                operation_parameters={},
+            )
+
+            operation_ids.append(operation_id)
+
+            self.wait_until(
+                lambda: self.manager.get_operation_status(
+                    operation_id
+                ).status == OperationStatus.TRANSMITTED
+            )
+
+            self.acknowledge_relay_operation(
+                mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+            )
+
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(
+                record.status,
+                OperationStatus.RETRY_PENDING,
+            )
+
+            self.assertEqual(record.attempt_count, 1)
+
+        self.assertEqual(
+            self.mock_transmit_command.call_count,
+            2,
+        )
+
+        self.mock_transmit_command.side_effect = (
+            PeripheralTransportUnavailableError(
+                "Simulated retry transport failure."
+            )
+        )
+
+        with self.manager._state_lock:
+            for operation_id in operation_ids:
+                self.manager._retry_deadlines[operation_id] = (
+                    monotonic() - 1.0
+                )
+
+        self.wait_for_communication_state(
+            CommunicationState.RECONNECTING
+        )
+
+        first_record = self.manager.get_operation_status(
+            operation_ids[0]
+        )
+
+        second_record = self.manager.get_operation_status(
+            operation_ids[1]
+        )
+
+        self.assertEqual(
+            first_record.status,
+            OperationStatus.FAILED,
+        )
+
+        self.assertIn(
+            "Retry transport unavailable:",
+            first_record.diagnostic_message,
+        )
+
+        self.assertEqual(
+            second_record.status,
+            OperationStatus.FAILED,
+        )
+
+        self.assertIn(
+            "Retry cancelled:",
+            second_record.diagnostic_message,
+        )
+
+        for operation_id in operation_ids:
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(record.attempt_count, 1)
+            self.assertIsNotNone(record.finished_at)
+            self.assertIsNone(record.completed_at)
+
+            self.assertNotIn(
+                operation_id,
+                self.manager._retry_deadlines,
+            )
+
+            self.assertNotIn(
+                operation_id,
+                self.manager._prepared_commands,
+            )
+
+        self.mock_transmit_command.side_effect = None
+
+        self.wait_for_communication_state(
+            CommunicationState.CONNECTED
+        )
+
+        self.assertEqual(
+            self.mock_transmit_command.call_count,
+            3,
+        )
+
+
+    def test_retry_rejected_when_peripheral_unavailable(self):
+        self.configure_message_profile(
+            retry_policy={
+                "maximum_retries": 2,
+                "interval_seconds": 60.0,
+            },
+        )
+
+        self.start_connected_manager()
+
+        self.connection.recv_match.return_value = (
+            self.build_message(
+                "TEST_DISCOVERY",
+                instance=0,
+            )
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().availability_status
+                == AvailabilityStatus.AVAILABLE
+            )
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_message(
+                "TEST_VERIFICATION",
+                instance=0,
+                verified=1,
+            )
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().verification_status
+                == VerificationStatus.VERIFIED
+            )
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_heartbeat()
+        )
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.RETRY_PENDING,
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().availability_status
+                == AvailabilityStatus.UNAVAILABLE
+            ),
+            timeout=15.0,
+        )
+
+        with self.manager._state_lock:
+            self.manager._retry_deadlines[operation_id] = (
+                monotonic() - 1.0
+            )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.FAILED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.completed_at)
+
+        self.assertIn(
+            "Retry preparation rejected:",
+            record.diagnostic_message,
+        )
+
+        self.assertIn(
+            "Peripheral is not available",
+            record.diagnostic_message,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._prepared_commands,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_retry_rejected_when_peripheral_unverified(self):
+        self.start_safety_critical_retry_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.RETRY_PENDING,
+        )
+
+        with self.manager._state_lock:
+            self.manager._retry_deadlines[operation_id] = (
+                monotonic() + 60.0
+            )
+
+        self.connection.recv_match.return_value = (
+            self.build_heartbeat()
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().verification_status
+                == VerificationStatus.UNVERIFIED
+            ),
+            timeout=15.0,
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_message(
+                "TEST_DISCOVERY",
+                instance=0,
+            )
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().availability_status
+                == AvailabilityStatus.AVAILABLE
+            )
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_heartbeat()
+        )
+
+        self.assertEqual(
+            self.get_peripheral_status().verification_status,
+            VerificationStatus.UNVERIFIED,
+        )
+
+        with self.manager._state_lock:
+            self.manager._retry_deadlines[operation_id] = (
+                monotonic() - 1.0
+            )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.FAILED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.completed_at)
+
+        self.assertIn(
+            "Retry preparation rejected:",
+            record.diagnostic_message,
+        )
+
+        self.assertIn(
+            "Peripheral verification requirements are not satisfied",
+            record.diagnostic_message,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._prepared_commands,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_retry_dispatch_revalidation(self):
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=60.0,
+        )
+
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.RETRY_PENDING,
+        )
+
+        with patch.object(
+            self.manager,
+            "_process_scheduled_operations",
+        ):
+            with self.manager._state_lock:
+                self.manager._retry_deadlines[operation_id] = (
+                    monotonic() - 1.0
+                )
+
+            self.wait_until(
+                lambda: self.manager.get_operation_status(
+                    operation_id
+                ).status == OperationStatus.QUEUED
+            )
+
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(record.attempt_count, 1)
+
+            self.assertIn(
+                operation_id,
+                self.manager._prepared_commands,
+            )
+
+            with patch.object(
+                self.manager,
+                "_process_communication",
+            ):
+                with self.manager._state_lock:
+                    entry = self.manager._registry[
+                        "test-peripheral"
+                    ]
+
+                    entry.runtime_status.availability_status = (
+                        AvailabilityStatus.UNAVAILABLE
+                    )
+
+                PeripheralManager._process_scheduled_operations(
+                    self.manager
+                )
+
+                record = self.manager.get_operation_status(
+                    operation_id
+                )
+
+                self.assertEqual(
+                    record.status,
+                    OperationStatus.FAILED,
+                )
+
+                self.assertEqual(record.attempt_count, 1)
+                self.assertIsNotNone(record.finished_at)
+                self.assertIsNone(record.completed_at)
+
+                self.assertIn(
+                    "Retry dispatch rejected:",
+                    record.diagnostic_message,
+                )
+
+                self.assertIn(
+                    "Peripheral is not available",
+                    record.diagnostic_message,
+                )
+
+                self.assertNotIn(
+                    operation_id,
+                    self.manager._retry_deadlines,
+                )
+
+                self.assertNotIn(
+                    operation_id,
+                    self.manager._prepared_commands,
+                )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_uncertain_retry_transmission(self):
+        self.configure_message_profile(
+            completion_mechanism="reported_state",
+            retry_policy={
+                "maximum_retries": 2,
+                "interval_seconds": 60.0,
+                "allow_indeterminate_retry": True,
+            },
+        )
+
+        self.start_connected_manager()
+
+        self.connection.recv_match.return_value = (
+            self.build_message(
+                "TEST_DISCOVERY",
+                instance=0,
+            )
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().availability_status
+                == AvailabilityStatus.AVAILABLE
+            )
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_message(
+                "TEST_VERIFICATION",
+                instance=0,
+                verified=1,
+            )
+        )
+
+        self.wait_until(
+            lambda: (
+                self.get_peripheral_status().verification_status
+                == VerificationStatus.VERIFIED
+            )
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_heartbeat()
+        )
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.RETRY_PENDING,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+
+        self.mock_transmit_command.side_effect = (
+            PeripheralTransmissionUncertainError(
+                "Simulated uncertain retry transmission."
+            )
+        )
+
+        with self.manager._state_lock:
+            self.manager._retry_deadlines[operation_id] = (
+                monotonic() - 1.0
+            )
+
+        self.wait_for_communication_state(
+            CommunicationState.RECONNECTING
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.INDETERMINATE,
+        )
+
+        self.assertEqual(record.attempt_count, 2)
+        self.assertIsNone(record.transmitted_at)
+        self.assertIsNone(record.acknowledged_at)
+        self.assertIsNone(record.completed_at)
+        self.assertIsNotNone(record.finished_at)
+
+        self.assertIn(
+            "Simulated uncertain retry transmission.",
+            record.diagnostic_message,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._prepared_commands,
+        )
+
+        self.assertIn(
+            operation_id,
+            self.manager._quarantined_completion_evidence,
+        )
+
+        self.mock_transmit_command.side_effect = None
+
+        self.wait_for_communication_state(
+            CommunicationState.CONNECTED
+        )
+
+        sleep(0.3)
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.INDETERMINATE,
+        )
+
+        self.assertEqual(record.attempt_count, 2)
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.assertIn(
+            operation_id,
+            self.manager._quarantined_completion_evidence,
+        )
+
+        key = AcknowledgmentCorrelationKey(
+            target_system=1,
+            target_component=1,
+            command_id=181,
+        )
+
+        owner = self.manager._acknowledgment_registry.get_owner(
+            key
+        )
+
+        self.assertIsNotNone(owner)
+        self.assertEqual(owner.operation_id, operation_id)
+        self.assertTrue(owner.quarantined)
+
+        self.assertEqual(
+            self.mock_transmit_command.call_count,
+            2,
+        )
+
+
+    def test_shutdown_awaiting_acknowledgment(self):
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.manager.stop()
+
+        status = self.manager.get_status()
+
+        self.assertEqual(
+            status.manager_state,
+            ManagerState.STOPPED,
+        )
+
+        self.assertEqual(
+            status.communication_state,
+            CommunicationState.DISCONNECTED,
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.INDETERMINATE,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.transmitted_at)
+        self.assertIsNone(record.acknowledged_at)
+        self.assertIsNone(record.completed_at)
+        self.assertIsNotNone(record.finished_at)
+
+        self.assertEqual(
+            record.diagnostic_message,
+            "Peripheral Manager shutdown before operation resolution.",
+        )
+
+        key = AcknowledgmentCorrelationKey(
+            target_system=1,
+            target_component=1,
+            command_id=181,
+        )
+
+        owner = self.manager._acknowledgment_registry.get_owner(
+            key
+        )
+
+        self.assertIsNotNone(owner)
+        self.assertEqual(owner.operation_id, operation_id)
+        self.assertTrue(owner.quarantined)
+
+        self.assertNotIn(
+            key,
+            self.manager._acknowledgment_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_shutdown_awaiting_completion_evidence(self):
+        self.start_safety_critical_retry_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_ACCEPTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.ACKNOWLEDGED,
+        )
+
+        self.assertIn(
+            operation_id,
+            self.manager._completion_deadlines,
+        )
+
+        self.manager.stop()
+
+        self.assertEqual(
+            self.manager.get_status().manager_state,
+            ManagerState.STOPPED,
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.INDETERMINATE,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.transmitted_at)
+        self.assertIsNotNone(record.acknowledged_at)
+        self.assertIsNone(record.completed_at)
+        self.assertIsNotNone(record.finished_at)
+
+        self.assertEqual(
+            record.diagnostic_message,
+            "Peripheral Manager shutdown before operation resolution.",
+        )
+
+        self.assertIn(
+            operation_id,
+            self.manager._quarantined_completion_evidence,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._completion_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_shutdown_awaiting_retry(self):
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=60.0,
+        )
+
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.RETRY_PENDING,
+        )
+
+        self.assertIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.manager.stop()
+
+        self.assertEqual(
+            self.manager.get_status().manager_state,
+            ManagerState.STOPPED,
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.FAILED,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.transmitted_at)
+        self.assertIsNotNone(record.acknowledged_at)
+        self.assertIsNone(record.completed_at)
+        self.assertIsNotNone(record.finished_at)
+
+        self.assertEqual(
+            record.diagnostic_message,
+            "Retry cancelled: "
+            "Peripheral Manager shutdown before operation resolution.",
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._prepared_commands,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_shutdown_with_prepared_retry(self):
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=60.0,
+        )
+
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.RETRY_PENDING,
+        )
+
+        with patch.object(
+            self.manager,
+            "_process_scheduled_operations",
+        ):
+            with self.manager._state_lock:
+                self.manager._retry_deadlines[operation_id] = (
+                    monotonic() - 1.0
+                )
+
+            self.wait_until(
+                lambda: self.manager.get_operation_status(
+                    operation_id
+                ).status == OperationStatus.QUEUED
+            )
+
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(record.attempt_count, 1)
+
+            self.assertIn(
+                operation_id,
+                self.manager._prepared_commands,
+            )
+
+            self.manager.stop()
+
+        self.assertEqual(
+            self.manager.get_status().manager_state,
+            ManagerState.STOPPED,
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.FAILED,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.transmitted_at)
+        self.assertIsNotNone(record.acknowledged_at)
+        self.assertIsNone(record.completed_at)
+        self.assertIsNotNone(record.finished_at)
+
+        self.assertEqual(
+            record.diagnostic_message,
+            "Retry cancelled: "
+            "Peripheral Manager shutdown before operation resolution.",
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._prepared_commands,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_shutdown_with_unprocessed_request(self):
+        self.start_connected_manager()
+
+        with patch.object(
+            self.manager,
+            "_process_operation_requests",
+        ):
+            operation_id = self.manager.submit_operation(
+                aircraft_peripheral_id="test-peripheral",
+                operation_name="activate",
+                operation_parameters={},
+            )
+
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(
+                record.status,
+                OperationStatus.REQUESTED,
+            )
+
+            self.manager.stop()
+
+        self.assertEqual(
+            self.manager.get_status().manager_state,
+            ManagerState.STOPPED,
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.CANCELLED,
+        )
+
+        self.assertEqual(record.attempt_count, 0)
+        self.assertIsNone(record.transmitted_at)
+        self.assertIsNone(record.acknowledged_at)
+        self.assertIsNone(record.completed_at)
+        self.assertIsNotNone(record.finished_at)
+
+        self.assertEqual(
+            record.diagnostic_message,
+            "Peripheral Manager shutdown before transmission.",
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._prepared_commands,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.mock_transmit_command.assert_not_called()
+
+
+    def test_shutdown_with_prepared_initial_operation(self):
+        self.start_connected_manager()
+
+        with patch.object(
+            self.manager,
+            "_process_scheduled_operations",
+        ):
+            operation_id = self.manager.submit_operation(
+                aircraft_peripheral_id="test-peripheral",
+                operation_name="activate",
+                operation_parameters={},
+            )
+
+            self.wait_until(
+                lambda: self.manager.get_operation_status(
+                    operation_id
+                ).status == OperationStatus.QUEUED
+            )
+
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(record.attempt_count, 0)
+
+            self.assertIn(
+                operation_id,
+                self.manager._prepared_commands,
+            )
+
+            self.manager.stop()
+
+        self.assertEqual(
+            self.manager.get_status().manager_state,
+            ManagerState.STOPPED,
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.CANCELLED,
+        )
+
+        self.assertEqual(record.attempt_count, 0)
+        self.assertIsNone(record.transmitted_at)
+        self.assertIsNone(record.acknowledged_at)
+        self.assertIsNone(record.completed_at)
+        self.assertIsNotNone(record.finished_at)
+
+        self.assertEqual(
+            record.diagnostic_message,
+            "Peripheral Manager shutdown before transmission.",
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._prepared_commands,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.mock_transmit_command.assert_not_called()
+
+
+    def test_shutdown_preserves_completed_operation(self):
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_ACCEPTED
+        )
+
+        original_record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            original_record.status,
+            OperationStatus.COMPLETED,
+        )
+
+        self.assertEqual(original_record.attempt_count, 1)
+        self.assertIsNotNone(original_record.completed_at)
+        self.assertIsNotNone(original_record.finished_at)
+
+        self.manager.stop()
+
+        self.assertEqual(
+            self.manager.get_status().manager_state,
+            ManagerState.STOPPED,
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(record, original_record)
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._prepared_commands,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_expired_in_progress_acknowledgment(self):
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        key = AcknowledgmentCorrelationKey(
+            target_system=1,
+            target_component=1,
+            command_id=181,
+        )
+
+        with patch.object(
+            self.manager,
+            "_expire_acknowledgment_deadlines",
+        ):
+            with self.manager._state_lock:
+                self.manager._acknowledgment_deadlines[key] = (
+                    monotonic() - 1.0
+                )
+
+            self.acknowledge_relay_operation(
+                mavutil.mavlink.MAV_RESULT_IN_PROGRESS
+            )
+
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(
+                record.status,
+                OperationStatus.TRANSMITTED,
+            )
+
+            self.assertIsNone(record.acknowledged_at)
+            self.assertIsNone(record.finished_at)
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.INDETERMINATE
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNone(record.acknowledged_at)
+        self.assertIsNone(record.completed_at)
+        self.assertIsNotNone(record.finished_at)
+
+        self.assertEqual(
+            record.diagnostic_message,
+            "Command acknowledgment deadline expired.",
+        )
+
+        owner = self.manager._acknowledgment_registry.get_owner(
+            key
+        )
+
+        self.assertIsNotNone(owner)
+        self.assertEqual(owner.operation_id, operation_id)
+        self.assertTrue(owner.quarantined)
+
+        self.assertNotIn(
+            key,
+            self.manager._acknowledgment_deadlines,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_expired_accepted_acknowledgment(self):
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        key = AcknowledgmentCorrelationKey(
+            target_system=1,
+            target_component=1,
+            command_id=181,
+        )
+
+        with patch.object(
+            self.manager,
+            "_expire_acknowledgment_deadlines",
+        ):
+            with self.manager._state_lock:
+                self.manager._acknowledgment_deadlines[key] = (
+                    monotonic() - 1.0
+                )
+
+            self.acknowledge_relay_operation(
+                mavutil.mavlink.MAV_RESULT_ACCEPTED
+            )
+
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(
+                record.status,
+                OperationStatus.COMPLETED,
+            )
+
+            self.assertEqual(record.attempt_count, 1)
+            self.assertIsNotNone(record.acknowledged_at)
+            self.assertIsNotNone(record.completed_at)
+            self.assertIsNotNone(record.finished_at)
+            self.assertIsNone(record.diagnostic_message)
+
+            owner = self.manager._acknowledgment_registry.get_owner(
+                key
+            )
+
+            self.assertIsNotNone(owner)
+            self.assertEqual(owner.operation_id, operation_id)
+            self.assertTrue(owner.quarantined)
+
+            self.assertNotIn(
+                key,
+                self.manager._acknowledgment_deadlines,
+            )
+
+        second_operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="deactivate",
+            operation_parameters={},
+        )
+
+        second_record = self.wait_for_operation_processing(
+            second_operation_id
+        )
+
+        self.assertEqual(
+            second_record.status,
+            OperationStatus.REJECTED,
+        )
+
+        self.assertEqual(second_record.attempt_count, 0)
+
+        self.assertEqual(
+            second_record.diagnostic_message,
+            "Command acknowledgment correlation "
+            "is quarantined.",
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_expired_completion_evidence(self):
+        self.start_safety_critical_retry_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_ACCEPTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.ACKNOWLEDGED,
+        )
+
+        with patch.object(
+            self.manager,
+            "_expire_completion_deadlines",
+        ):
+            with self.manager._state_lock:
+                self.manager._completion_deadlines[operation_id] = (
+                    monotonic() - 1.0
+                )
+
+            self.manager._process_completion_evidence(
+                self.build_message(
+                    "TEST_COMPLETION",
+                    instance=0,
+                    state=1,
+                )
+            )
+
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(
+                record.status,
+                OperationStatus.ACKNOWLEDGED,
+            )
+
+            self.assertIsNone(record.completed_at)
+            self.assertIsNone(record.finished_at)
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.INDETERMINATE
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.transmitted_at)
+        self.assertIsNotNone(record.acknowledged_at)
+        self.assertIsNone(record.completed_at)
+        self.assertIsNotNone(record.finished_at)
+
+        self.assertEqual(
+            record.diagnostic_message,
+            "Independent completion evidence deadline expired.",
+        )
+
+        self.assertIn(
+            operation_id,
+            self.manager._quarantined_completion_evidence,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._completion_deadlines,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._observed_completion_evidence,
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
     def test_unavailable_peripheral_after_recovery(self):
         self.configure_message_profile()
         self.start_connected_manager()
@@ -1712,7 +3585,10 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
         )
 
 
-    def acknowledge_relay_operation(self):
+    def acknowledge_relay_operation(
+        self,
+        result=mavutil.mavlink.MAV_RESULT_ACCEPTED,
+    ):
         message = Mock()
 
         message.get_type.return_value = "COMMAND_ACK"
@@ -1723,9 +3599,587 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
         message.target_system = 255
         message.target_component = 191
         message.command = 181
-        message.result = mavutil.mavlink.MAV_RESULT_ACCEPTED
+        message.result = result
 
         self.manager._process_acknowledgment(message)
+
+
+    def test_default_retry_policy(self):
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(operation_id).status
+            == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(operation_id)
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.FAILED,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.acknowledged_at)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.completed_at)
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_successful_operation_retry(self):
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=1.0,
+        )
+
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(operation_id).status
+            == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(operation_id)
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.RETRY_PENDING,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNone(record.finished_at)
+
+        self.mock_transmit_command.assert_called_once()
+
+        self.wait_until(
+            lambda: (
+                self.manager.get_operation_status(operation_id).status
+                == OperationStatus.TRANSMITTED
+                and self.manager.get_operation_status(operation_id).attempt_count
+                == 2
+            )
+        )
+
+        record = self.manager.get_operation_status(operation_id)
+
+        self.assertIsNotNone(record.transmitted_at)
+        self.assertIsNone(record.acknowledged_at)
+        self.assertIsNone(record.completed_at)
+        self.assertIsNone(record.finished_at)
+        self.assertIsNone(record.diagnostic_message)
+
+        self.assertEqual(
+            self.mock_transmit_command.call_count,
+            2,
+        )
+
+        first_command = (
+            self.mock_transmit_command.call_args_list[0].args[0]
+        )
+
+        second_command = (
+            self.mock_transmit_command.call_args_list[1].args[0]
+        )
+
+        self.assertEqual(first_command["confirmation"], 0)
+        self.assertEqual(second_command["confirmation"], 1)
+
+        self.acknowledge_relay_operation()
+
+        record = self.manager.get_operation_status(operation_id)
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.COMPLETED,
+        )
+
+        self.assertEqual(record.attempt_count, 2)
+        self.assertIsNotNone(record.acknowledged_at)
+        self.assertIsNotNone(record.completed_at)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.diagnostic_message)
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+
+    def test_retry_interval_and_exhaustion(self):
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=1.0,
+        )
+
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        for expected_attempt in (2, 3):
+            rejected_at = monotonic()
+
+            self.acknowledge_relay_operation(
+                mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+            )
+
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(
+                record.status,
+                OperationStatus.RETRY_PENDING,
+            )
+
+            self.assertEqual(
+                record.attempt_count,
+                expected_attempt - 1,
+            )
+
+            self.wait_until(
+                lambda: (
+                    self.manager.get_operation_status(
+                        operation_id
+                    ).status == OperationStatus.TRANSMITTED
+                    and self.manager.get_operation_status(
+                        operation_id
+                    ).attempt_count == expected_attempt
+                )
+            )
+
+            self.assertGreaterEqual(
+                monotonic() - rejected_at,
+                1.0,
+            )
+
+            self.assertEqual(
+                self.mock_transmit_command.call_count,
+                expected_attempt,
+            )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.FAILED,
+        )
+
+        self.assertEqual(record.attempt_count, 3)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.completed_at)
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.assertEqual(
+            self.mock_transmit_command.call_count,
+            3,
+        )
+
+        confirmations = [
+            call.args[0]["confirmation"]
+            for call in self.mock_transmit_command.call_args_list
+        ]
+
+        self.assertEqual(confirmations, [0, 1, 2])
+
+
+    def test_definitive_rejections_not_retried(self):
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=1.0,
+        )
+
+        self.start_connected_manager()
+
+        for expected_count, result in enumerate(
+            (
+                mavutil.mavlink.MAV_RESULT_DENIED,
+                mavutil.mavlink.MAV_RESULT_UNSUPPORTED,
+            ),
+            start=1,
+        ):
+            with self.subTest(result=result):
+                operation_id = self.manager.submit_operation(
+                    aircraft_peripheral_id="test-peripheral",
+                    operation_name="activate",
+                    operation_parameters={},
+                )
+
+                self.wait_until(
+                    lambda: self.manager.get_operation_status(
+                        operation_id
+                    ).status == OperationStatus.TRANSMITTED
+                )
+
+                self.acknowledge_relay_operation(result)
+
+                record = self.manager.get_operation_status(
+                    operation_id
+                )
+
+                self.assertEqual(
+                    record.status,
+                    OperationStatus.FAILED,
+                )
+
+                self.assertEqual(record.attempt_count, 1)
+                self.assertIsNotNone(record.acknowledged_at)
+                self.assertIsNotNone(record.finished_at)
+                self.assertIsNone(record.completed_at)
+
+                self.assertNotIn(
+                    operation_id,
+                    self.manager._retry_deadlines,
+                )
+
+                self.assertEqual(
+                    self.mock_transmit_command.call_count,
+                    expected_count,
+                )
+
+
+    def verify_indeterminate_outcome_not_retried(self, result):
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=1.0,
+            allow_indeterminate_retry=True,
+        )
+
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(result)
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.INDETERMINATE,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.acknowledged_at)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.completed_at)
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        correlation_key = AcknowledgmentCorrelationKey(
+            target_system=1,
+            target_component=1,
+            command_id=181,
+        )
+
+        self.assertTrue(
+            self.manager._acknowledgment_registry.is_quarantined(
+                correlation_key
+            )
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_indeterminate_outcome_not_retried(self):
+        self.verify_indeterminate_outcome_not_retried(
+            mavutil.mavlink.MAV_RESULT_FAILED
+        )
+
+
+    def test_unrecognized_acknowledgment_not_retried(self):
+        self.verify_indeterminate_outcome_not_retried(255)
+
+
+    def test_temporary_rejection_after_in_progress(self):
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=1.0,
+            allow_indeterminate_retry=True,
+        )
+
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_IN_PROGRESS
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.ACKNOWLEDGED,
+        )
+
+        self.assertIsNone(record.finished_at)
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.INDETERMINATE,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.completed_at)
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        correlation_key = AcknowledgmentCorrelationKey(
+            target_system=1,
+            target_component=1,
+            command_id=181,
+        )
+
+        self.assertTrue(
+            self.manager._acknowledgment_registry.is_quarantined(
+                correlation_key
+            )
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_late_temporary_rejection_not_retried(self):
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=1.0,
+            allow_indeterminate_retry=True,
+        )
+
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        correlation_key = AcknowledgmentCorrelationKey(
+            target_system=1,
+            target_component=1,
+            command_id=181,
+        )
+
+        with self.manager._state_lock:
+            self.manager._acknowledgment_deadlines[
+                correlation_key
+            ] = monotonic() - 1.0
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.INDETERMINATE
+        )
+
+        self.assertTrue(
+            self.manager._acknowledgment_registry.is_quarantined(
+                correlation_key
+            )
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.acknowledge_relay_operation(
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+        )
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.INDETERMINATE,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.assertIsNotNone(record.acknowledged_at)
+        self.assertIsNotNone(record.finished_at)
+        self.assertIsNone(record.completed_at)
+
+        self.assertTrue(
+            self.manager._acknowledgment_registry.is_quarantined(
+                correlation_key
+            )
+        )
+
+        self.assertNotIn(
+            operation_id,
+            self.manager._retry_deadlines,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_expired_acknowledgment_not_retried(self):
+        self.configure_retry_profile(
+            maximum_retries=2,
+            interval_seconds=1.0,
+            allow_indeterminate_retry=True,
+        )
+
+        self.start_connected_manager()
+
+        operation_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+        )
+
+        self.wait_until(
+            lambda: self.manager.get_operation_status(
+                operation_id
+            ).status == OperationStatus.TRANSMITTED
+        )
+
+        key = AcknowledgmentCorrelationKey(1, 1, 181)
+
+        with patch.object(
+            self.manager,
+            "_expire_acknowledgment_deadlines",
+        ):
+            with self.manager._state_lock:
+                self.manager._acknowledgment_deadlines[key] = (
+                    monotonic() - 1.0
+                )
+
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(
+                record.status,
+                OperationStatus.TRANSMITTED,
+            )
+
+            self.acknowledge_relay_operation(
+                mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED
+            )
+
+            record = self.manager.get_operation_status(
+                operation_id
+            )
+
+            self.assertEqual(
+                record.status,
+                OperationStatus.INDETERMINATE,
+            )
+
+            self.assertEqual(record.attempt_count, 1)
+            self.assertIsNotNone(record.acknowledged_at)
+            self.assertIsNotNone(record.finished_at)
+            self.assertIsNone(record.completed_at)
+
+            self.assertNotIn(
+                operation_id,
+                self.manager._retry_deadlines,
+            )
+
+            self.assertNotIn(
+                key,
+                self.manager._acknowledgment_deadlines,
+            )
+
+            self.assertTrue(
+                self.manager._acknowledgment_registry.is_quarantined(
+                    key
+                )
+            )
+
+            self.mock_transmit_command.assert_called_once()
 
 
     def test_late_acknowledgment_preserves_quarantine(self):

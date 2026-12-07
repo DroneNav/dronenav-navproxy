@@ -230,15 +230,16 @@ def prepare_native_command(
     compiled_command: dict[str, Any],
     target_system: int,
     target_component: int,
+    confirmation: int = 0,
 ) -> dict[str, Any]:
-    """Prepare a native command for initial transmission."""
+    """Prepare a native command for transmission."""
 
     try:
         return emit_command_long(
             compiled_command,
             target_system=target_system,
             target_component=target_component,
-            confirmation=0,
+            confirmation=confirmation,
         )
 
     except CommandLongEmissionError as exc:

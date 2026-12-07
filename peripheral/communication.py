@@ -20,6 +20,14 @@ from app.navproxy.peripheral.transport_writer import (
 )
 
 
+def resolve_peripheral_dialect():
+    """Resolve the MAVLink 2.0 dialect without changing global state."""
+
+    return import_module(
+        f"pymavlink.dialects.v20.{mavutil.current_dialect}"
+    )
+
+
 class PeripheralCommunication:
     """Manage an independent MAVLink connection."""
 
@@ -40,9 +48,7 @@ class PeripheralCommunication:
                 "Peripheral communication is already open."
             )
 
-        dialect = import_module(
-            f"pymavlink.dialects.v20.{mavutil.current_dialect}"
-        )
+        dialect = resolve_peripheral_dialect()
 
         connection = mavutil.mavlink_connection(
             self._configuration.connection_string,

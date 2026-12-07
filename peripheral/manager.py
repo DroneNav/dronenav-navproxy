@@ -37,6 +37,7 @@ from app.navproxy.peripheral.configuration_loader import (
 
 from app.navproxy.peripheral.communication import (
     PeripheralCommunication,
+    resolve_peripheral_dialect,
 )
 
 from app.navproxy.peripheral.acknowledgment import (
@@ -138,6 +139,10 @@ class PeripheralManager:
         ] = {}
 
         self._quarantined_completion_evidence: set[str] = set()
+
+        self._retry_deadlines: dict[
+            str, float
+        ] = {}
 
         self._prepared_commands: dict[
             str, dict[str, Any]
@@ -383,6 +388,43 @@ class PeripheralManager:
                 record.diagnostic_message = diagnostic_message
 
 
+    def _cancel_pending_retries(
+        self,
+        diagnostic_message: str,
+    ) -> None:
+        """Terminate retries without retransmitting commands."""
+
+        with self._state_lock:
+            now = datetime.now(timezone.utc)
+
+            for operation_id, record in self._operations.items():
+                if record.status not in {
+                    OperationStatus.RETRY_PENDING,
+                    OperationStatus.QUEUED,
+                }:
+                    continue
+
+                if record.attempt_count == 0:
+                    continue
+
+                self._retry_deadlines.pop(
+                    operation_id,
+                    None,
+                )
+
+                self._prepared_commands.pop(
+                    operation_id,
+                    None,
+                )
+
+                record.status = OperationStatus.FAILED
+                record.finished_at = now
+                record.diagnostic_message = (
+                    "Retry cancelled: "
+                    f"{diagnostic_message}"
+                )
+
+
     def _handle_communication_loss(
         self,
         diagnostic_message: str,
@@ -404,6 +446,10 @@ class PeripheralManager:
         )
 
         self._invalidate_outstanding_completions(
+            diagnostic_message
+        )
+
+        self._cancel_pending_retries(
             diagnostic_message
         )
 
@@ -719,6 +765,18 @@ class PeripheralManager:
             if record.status != OperationStatus.TRANSMITTED:
                 return
 
+            acknowledgment_deadline = (
+                self._acknowledgment_deadlines.get(
+                    correlation_key
+                )
+            )
+
+            if (
+                acknowledgment_deadline is None
+                or monotonic() >= acknowledgment_deadline
+            ):
+                return
+
             if self._acknowledgment_registry.is_quarantined(
                 correlation_key
             ):
@@ -745,7 +803,14 @@ class PeripheralManager:
         }:
             return
 
-        if operation_id not in self._completion_deadlines:
+        completion_deadline = self._completion_deadlines.get(
+            operation_id
+        )
+
+        if (
+            completion_deadline is None
+            or monotonic() >= completion_deadline
+        ):
             return
 
         if operation_id not in self._observed_completion_evidence:
@@ -793,6 +858,38 @@ class PeripheralManager:
             }:
                 return
 
+            acknowledgment_deadline = (
+                self._acknowledgment_deadlines.get(
+                    correlation_key
+                )
+            )
+
+            now = datetime.now(timezone.utc)
+
+            if (
+                acknowledgment_deadline is None
+                or monotonic() >= acknowledgment_deadline
+            ):
+                self._acknowledgment_registry.quarantine(
+                    correlation_key,
+                    operation_id,
+                )
+
+                self._quarantine_completion_evidence(
+                    operation_id
+                )
+
+                self._observed_completion_evidence.pop(
+                    operation_id,
+                    None,
+                )
+
+                record.status = OperationStatus.INDETERMINATE
+                record.finished_at = now
+                record.diagnostic_message = (
+                    "Command acknowledgment deadline expired."
+                )
+
             was_indeterminate = (
                 record.status == OperationStatus.INDETERMINATE
             )
@@ -802,8 +899,6 @@ class PeripheralManager:
                     record.request
                 )
             )
-
-            now = datetime.now(timezone.utc)
 
             if record.acknowledged_at is None:
                 record.acknowledged_at = now
@@ -860,6 +955,8 @@ class PeripheralManager:
         operation_id,
         result,
     ) -> None:
+        """Process a rejected command and evaluate retry eligibility."""
+
         with self._state_lock:
             if operation_id in self._resolved_acknowledgments:
                 return
@@ -875,17 +972,28 @@ class PeripheralManager:
 
             now = datetime.now(timezone.utc)
 
+            acknowledgment_deadline = (
+                self._acknowledgment_deadlines.get(
+                    correlation_key
+                )
+            )
+
+            outcome_indeterminate = (
+                record.status != OperationStatus.TRANSMITTED
+                or acknowledgment_deadline is None
+                or monotonic() >= acknowledgment_deadline
+                or self._acknowledgment_registry.is_quarantined(
+                    correlation_key
+                )
+                or operation_id in self._observed_completion_evidence
+            )
+
             if record.acknowledged_at is None:
                 record.acknowledged_at = now
 
             self._acknowledgment_deadlines.pop(
                 correlation_key,
                 None,
-            )
-
-            self._acknowledgment_registry.release(
-                correlation_key,
-                operation_id,
             )
 
             self._resolved_acknowledgments.add(
@@ -897,9 +1005,54 @@ class PeripheralManager:
                 None,
             )
 
+            if outcome_indeterminate:
+                self._acknowledgment_registry.quarantine(
+                    correlation_key,
+                    operation_id,
+                )
+
+                self._quarantine_completion_evidence(
+                    operation_id
+                )
+
+                record.status = OperationStatus.INDETERMINATE
+                record.finished_at = now
+                record.diagnostic_message = (
+                    f"Command acknowledgment returned result {result}; "
+                    "physical operation outcome is uncertain."
+                )
+
+                return
+
+            self._acknowledgment_registry.release(
+                correlation_key,
+                operation_id,
+            )
+
             self._release_completion_evidence(
                 operation_id
             )
+
+            if (
+                result
+                == resolve_peripheral_dialect().MAV_RESULT_TEMPORARILY_REJECTED
+            ):
+                retry_delay = self._resolve_retry_delay(
+                    record,
+                    outcome_indeterminate=False,
+                )
+
+                if retry_delay is not None:
+                    self._schedule_operation_retry(
+                        record,
+                        delay_seconds=retry_delay,
+                        diagnostic_message=(
+                            "Command temporarily rejected; "
+                            "retry pending."
+                        ),
+                    )
+
+                    return
 
             record.status = OperationStatus.FAILED
             record.finished_at = now
@@ -971,34 +1124,34 @@ class PeripheralManager:
     ) -> None:
         """Dispatch a command acknowledgment according to its result."""
 
+        dialect = resolve_peripheral_dialect()
+
         result = message.result
 
-        if result == mavutil.mavlink.MAV_RESULT_IN_PROGRESS:
+        if result == dialect.MAV_RESULT_IN_PROGRESS:
             self._process_acknowledgment_in_progress(
                 correlation_key,
                 operation_id,
             )
 
-        elif result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
+        elif result == dialect.MAV_RESULT_ACCEPTED:
             self._process_acknowledgment_accepted(
                 correlation_key,
                 operation_id,
             )
 
         elif result in {
-            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED,
-            mavutil.mavlink.MAV_RESULT_DENIED,
-            mavutil.mavlink.MAV_RESULT_UNSUPPORTED,
+            dialect.MAV_RESULT_TEMPORARILY_REJECTED,
+            dialect.MAV_RESULT_DENIED,
+            dialect.MAV_RESULT_UNSUPPORTED,
         }:
             self._process_acknowledgment_failed(
                 correlation_key,
                 operation_id,
                 result,
             )
-        elif result in {
-            mavutil.mavlink.MAV_RESULT_FAILED,
-            mavutil.mavlink.MAV_RESULT_CANCELLED,
-        }:
+
+        else:
             self._process_acknowledgment_indeterminate(
                 correlation_key,
                 operation_id,
@@ -1158,6 +1311,24 @@ class PeripheralManager:
     def _shutdown_communication(self) -> None:
         """Release independent peripheral communications."""
 
+        shutdown_message = (
+            "Peripheral Manager shutdown before operation resolution."
+        )
+
+        self._invalidate_outstanding_acknowledgments(
+            shutdown_message
+        )
+
+        self._invalidate_outstanding_completions(
+            shutdown_message
+        )
+
+        self._cancel_pending_retries(
+            shutdown_message
+        )
+
+        self._cancel_untransmitted_operations()
+
         diagnostic_message = None
 
         if self._communication is not None:
@@ -1238,11 +1409,12 @@ class PeripheralManager:
             command_id=compiled_command["command_id"],
         )
 
+
     def _process_operation_request(
         self,
         request: PeripheralOperationRequest,
     ) -> None:
-        """Validate and prepare an individual operation request."""
+        """Validate and prepare an initial operation or retry."""
 
         try:
             entry = self._registry.get(
@@ -1298,8 +1470,17 @@ class PeripheralManager:
         ) as exc:
             with self._state_lock:
                 record = self._operations[request.operation_id]
-                record.status = OperationStatus.REJECTED
-                record.diagnostic_message = str(exc)
+
+                if record.attempt_count > 0:
+                    record.status = OperationStatus.FAILED
+                    record.diagnostic_message = (
+                        f"Retry preparation rejected: {exc}"
+                    )
+
+                else:
+                    record.status = OperationStatus.REJECTED
+                    record.diagnostic_message = str(exc)
+
                 record.finished_at = datetime.now(timezone.utc)
 
             return
@@ -1325,6 +1506,7 @@ class PeripheralManager:
             )
 
             record.status = OperationStatus.QUEUED
+
 
     def _process_operation_requests(self) -> None:
         """Process the next pending peripheral operation request."""
@@ -1385,8 +1567,8 @@ class PeripheralManager:
     ) -> tuple[
         AcknowledgmentCorrelationKey,
         dict[str, Any],
-    ] | None:
-        """Prepare an eligible queued command for transmission."""
+         ] | None:
+        """Prepare an eligible queued initial command or retry."""
 
         self._validate_scheduled_operation(request)
 
@@ -1409,32 +1591,51 @@ class PeripheralManager:
         ) is not None:
             return None
 
+        with self._state_lock:
+            record = self._operations[request.operation_id]
+
+            confirmation = min(
+                record.attempt_count,
+                255,
+            )
+
         native_command = prepare_native_command(
             compiled_command=compiled_command,
             target_system=correlation_key.target_system,
             target_component=correlation_key.target_component,
+            confirmation=confirmation,
         )
 
         return correlation_key, native_command
+
 
     def _reject_scheduled_operation(
         self,
         operation_id: str,
         diagnostic_message: str,
     ) -> None:
-        """Reject a queued operation before transmission."""
+        """Reject a queued initial operation or retry."""
 
         with self._state_lock:
             record = self._operations[operation_id]
 
-            record.status = OperationStatus.REJECTED
-            record.diagnostic_message = diagnostic_message
+            if record.attempt_count > 0:
+                record.status = OperationStatus.FAILED
+                record.diagnostic_message = (
+                    f"Retry dispatch rejected: {diagnostic_message}"
+                )
+
+            else:
+                record.status = OperationStatus.REJECTED
+                record.diagnostic_message = diagnostic_message
+
             record.finished_at = datetime.now(timezone.utc)
 
             self._prepared_commands.pop(
                 operation_id,
                 None,
             )
+
 
     def _acquire_scheduled_command(
         self,
@@ -1450,6 +1651,100 @@ class PeripheralManager:
             correlation_key,
             operation_id,
         )
+
+
+    def _resolve_retry_policy(
+        self,
+        request: PeripheralOperationRequest,
+    ) -> tuple[int, float, bool]:
+        """Resolve the effective peripheral operation retry policy."""
+
+        entry = self._registry[
+            request.aircraft_peripheral_id
+        ]
+
+        operation = entry.installation.profile[
+            "operations"
+        ][request.operation_name]
+
+        retry = operation["runtime"].get(
+            "retry",
+            {},
+        )
+
+        maximum_retries = retry.get(
+            "maximum_retries",
+            0,
+        )
+
+        interval_seconds = float(
+            retry.get("interval_seconds", 0.0)
+        )
+
+        allow_indeterminate_retry = (
+            retry.get("allow_indeterminate_retry", False)
+            and not entry.installation.safety_critical
+        )
+
+        return (
+            maximum_retries,
+            interval_seconds,
+            allow_indeterminate_retry,
+        )
+
+
+    def _resolve_retry_delay(
+        self,
+        record: PeripheralOperationRecord,
+        *,
+        outcome_indeterminate: bool,
+    ) -> float | None:
+        """Determine whether another attempt is authorized."""
+
+        (
+            maximum_retries,
+            interval_seconds,
+            allow_indeterminate_retry,
+        ) = self._resolve_retry_policy(
+            record.request
+        )
+
+        if maximum_retries == 0:
+            return None
+
+        if record.attempt_count == 0:
+            return None
+
+        if record.attempt_count > maximum_retries:
+            return None
+
+        if (
+            outcome_indeterminate
+            and not allow_indeterminate_retry
+        ):
+            return None
+
+        return interval_seconds
+
+
+    def _schedule_operation_retry(
+        self,
+        record: PeripheralOperationRecord,
+        *,
+        delay_seconds: float,
+        diagnostic_message: str,
+    ) -> None:
+        """Schedule an authorized retry while holding the state lock."""
+
+        operation_id = record.request.operation_id
+
+        self._retry_deadlines[operation_id] = (
+            monotonic() + delay_seconds
+        )
+
+        record.status = OperationStatus.RETRY_PENDING
+        record.finished_at = None
+        record.diagnostic_message = diagnostic_message
 
 
     def _resolve_acknowledgment_timeout(
@@ -1479,7 +1774,7 @@ class PeripheralManager:
         correlation_key: AcknowledgmentCorrelationKey,
         native_command: dict[str, Any],
     ) -> None:
-        """Transmit a queued command with established correlation ownership."""
+        """Transmit an initial command or retry with correlation ownership."""
 
         communication_failure = None
 
@@ -1519,13 +1814,30 @@ class PeripheralManager:
                     operation_id
                 )
 
-                record.status = OperationStatus.REJECTED
-                record.diagnostic_message = str(exc)
+                if record.attempt_count > 0:
+                    record.status = OperationStatus.FAILED
+                    record.diagnostic_message = (
+                        f"Retry transport unavailable: {exc}"
+                    )
+
+                else:
+                    record.status = OperationStatus.REJECTED
+                    record.diagnostic_message = str(exc)
+
                 record.finished_at = datetime.now(timezone.utc)
 
                 communication_failure = str(exc)
 
             except Exception as exc:
+                self._resolved_acknowledgments.discard(
+                    operation_id
+                )
+
+                self._observed_completion_evidence.pop(
+                    operation_id,
+                    None,
+                )
+
                 self._acknowledgment_registry.quarantine(
                     correlation_key,
                     operation_id,
@@ -1536,6 +1848,10 @@ class PeripheralManager:
                 )
 
                 record.attempt_count += 1
+                record.transmitted_at = None
+                record.acknowledged_at = None
+                record.completed_at = None
+
                 record.status = OperationStatus.INDETERMINATE
                 record.diagnostic_message = (
                     f"{type(exc).__name__}: {exc}"
@@ -1547,12 +1863,25 @@ class PeripheralManager:
                 )
 
             else:
+                self._resolved_acknowledgments.discard(
+                    operation_id
+                )
+
+                self._observed_completion_evidence.pop(
+                    operation_id,
+                    None,
+                )
+
                 self._acknowledgment_deadlines[
                     correlation_key
                 ] = monotonic() + acknowledgment_timeout
 
                 record.attempt_count += 1
                 record.transmitted_at = datetime.now(timezone.utc)
+                record.acknowledged_at = None
+                record.completed_at = None
+                record.finished_at = None
+                record.diagnostic_message = None
                 record.status = OperationStatus.TRANSMITTED
 
             self._prepared_commands.pop(
@@ -1566,6 +1895,42 @@ class PeripheralManager:
             )
 
 
+    def _process_pending_retries(self) -> None:
+        """Return eligible retries to the existing operation dispatcher."""
+
+        if self._stop_event.is_set():
+            return
+
+        now = monotonic()
+
+        with self._state_lock:
+            due_operation_ids = [
+                operation_id
+                for operation_id, deadline
+                in self._retry_deadlines.items()
+                if now >= deadline
+            ]
+
+        for operation_id in due_operation_ids:
+            if self._stop_event.is_set():
+                return
+
+            with self._state_lock:
+                record = self._operations[operation_id]
+
+                self._retry_deadlines.pop(
+                    operation_id,
+                    None,
+                )
+
+                if record.status != OperationStatus.RETRY_PENDING:
+                    continue
+
+                request = record.request
+
+            self._process_operation_request(request)
+
+
     def _process_scheduled_operations(self) -> None:
         """Process queued operations in scheduling order."""
 
@@ -1574,12 +1939,15 @@ class PeripheralManager:
                 return
 
             with self._state_lock:
+                compiled_command = (
+                    self._prepared_commands.get(operation_id)
+                )
+
+                if compiled_command is None:
+                    continue
+
                 record = self._operations[operation_id]
                 request = record.request
-
-                compiled_command = (
-                    self._prepared_commands[operation_id]
-                )
 
             try:
                 prepared = self._prepare_scheduled_command(
@@ -1727,6 +2095,7 @@ class PeripheralManager:
                 self._process_communication()
                 self._expire_peripheral_evidence()
                 self._process_operation_requests()
+                self._process_pending_retries()
                 self._process_scheduled_operations()
 
                 self._stop_event.wait(timeout=0.1)
