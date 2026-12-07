@@ -39,6 +39,18 @@ from app.navproxy.peripheral.communication import (
     PeripheralCommunication,
 )
 
+from app.navproxy.peripheral.acknowledgment import (
+    AcknowledgmentCorrelationKey,
+    AcknowledgmentCorrelationRegistry,
+    resolve_acknowledgment_key,
+)
+
+from app.navproxy.peripheral.message_evidence import (
+    resolve_message_evidence,
+    message_evidence_overlaps,
+    matches_resolved_message_evidence,
+)
+
 from app.navproxy.peripheral.discovery import (
     PeripheralEvidenceState,
     process_message_evidence,
@@ -49,6 +61,14 @@ from app.navproxy.peripheral.discovery import (
 
 from app.navproxy.peripheral.operation_processor import (
     prepare_operation,
+    prepare_native_command,
+    validate_peripheral_eligibility,
+    validate_operation_compatibility,
+)
+
+from app.navproxy.peripheral.transport_writer import (
+    PeripheralTransportUnavailableError,
+    PeripheralTransmissionUncertainError,
 )
 
 from app.navproxy.peripheral.profile_validator import (
@@ -94,6 +114,30 @@ class PeripheralManager:
         ] = {}
 
         self._command_metadata: dict[str, Any] = {}
+
+        self._acknowledgment_registry = (
+            AcknowledgmentCorrelationRegistry()
+        )
+
+        self._acknowledgment_deadlines: dict[
+            AcknowledgmentCorrelationKey, float
+        ] = {}
+
+        self._resolved_acknowledgments: set[str] = set()
+
+        self._completion_evidence: dict[
+            str, dict[str, Any]
+        ] = {}
+
+        self._completion_deadlines: dict[
+            str, float
+        ] = {}
+
+        self._observed_completion_evidence: dict[
+            str, datetime
+        ] = {}
+
+        self._quarantined_completion_evidence: set[str] = set()
 
         self._prepared_commands: dict[
             str, dict[str, Any]
@@ -272,6 +316,73 @@ class PeripheralManager:
         self._last_heartbeat_monotonic = None
 
 
+    def _invalidate_outstanding_acknowledgments(
+        self,
+        diagnostic_message: str,
+    ) -> None:
+        with self._state_lock:
+            for correlation_key in tuple(
+                self._acknowledgment_deadlines
+            ):
+                owner = self._acknowledgment_registry.get_owner(
+                    correlation_key
+                )
+
+                if owner is None:
+                    raise RuntimeError(
+                        "Acknowledgment deadline has no correlation owner."
+                    )
+
+                operation_id = owner.operation_id
+                record = self._operations[operation_id]
+
+                self._acknowledgment_registry.quarantine(
+                    correlation_key,
+                    operation_id,
+                )
+
+                self._quarantine_completion_evidence(
+                    operation_id
+                )
+
+                self._observed_completion_evidence.pop(
+                    operation_id,
+                    None,
+                )
+
+                record.status = OperationStatus.INDETERMINATE
+                record.finished_at = datetime.now(timezone.utc)
+                record.diagnostic_message = diagnostic_message
+
+                del self._acknowledgment_deadlines[
+                    correlation_key
+                ]
+
+
+    def _invalidate_outstanding_completions(
+        self,
+        diagnostic_message: str,
+    ) -> None:
+        with self._state_lock:
+            for operation_id in tuple(
+                self._completion_deadlines
+            ):
+                record = self._operations[operation_id]
+
+                self._quarantine_completion_evidence(
+                    operation_id
+                )
+
+                self._observed_completion_evidence.pop(
+                    operation_id,
+                    None,
+                )
+
+                record.status = OperationStatus.INDETERMINATE
+                record.finished_at = datetime.now(timezone.utc)
+                record.diagnostic_message = diagnostic_message
+
+
     def _handle_communication_loss(
         self,
         diagnostic_message: str,
@@ -287,6 +398,14 @@ class PeripheralManager:
 
         self._connection_opened_at = None
         self._last_heartbeat_monotonic = None
+
+        self._invalidate_outstanding_acknowledgments(
+            diagnostic_message
+        )
+
+        self._invalidate_outstanding_completions(
+            diagnostic_message
+        )
 
         if self._communication_configuration is not None:
             self._next_connection_attempt_at = (
@@ -448,6 +567,535 @@ class PeripheralManager:
                 )
 
 
+    def _resolve_completion_mechanism(
+        self,
+        request: PeripheralOperationRequest,
+    ) -> str:
+        """Resolve the profile-declared operation completion mechanism."""
+
+        entry = self._registry[
+            request.aircraft_peripheral_id
+        ]
+
+        operation = entry.installation.profile[
+            "operations"
+        ][request.operation_name]
+
+        return operation["runtime"]["completion"]["mechanism"]
+
+
+    def _resolve_completion_timeout(
+        self,
+        request: PeripheralOperationRequest,
+    ) -> float:
+        """Resolve the profile-declared completion timeout."""
+
+        entry = self._registry[
+            request.aircraft_peripheral_id
+        ]
+
+        operation = entry.installation.profile[
+            "operations"
+        ][request.operation_name]
+
+        return float(
+            operation["runtime"][
+                "completion_timeout_seconds"
+            ]
+        )
+
+
+    def _resolve_completion_evidence(
+        self,
+        record: PeripheralOperationRecord,
+    ) -> dict[str, Any] | None:
+        """Resolve the independent completion evidence for an operation."""
+
+        request = record.request
+
+        entry = self._registry[
+            request.aircraft_peripheral_id
+        ]
+
+        operation = entry.installation.profile[
+            "operations"
+        ][request.operation_name]
+
+        completion = operation["runtime"]["completion"]
+
+        if completion["mechanism"] == "acknowledgment":
+            return None
+
+        return resolve_message_evidence(
+            evidence=completion["evidence"],
+            installation_parameters=(
+                entry.installation.installation_parameters
+            ),
+            operation_parameters=record.validated_parameters,
+        )
+
+
+    def _completion_evidence_available(
+        self,
+        evidence: dict[str, Any] | None,
+    ) -> bool:
+        """Determine whether completion evidence is available for reservation."""
+
+        if evidence is None:
+            return True
+
+        available = True
+
+        for operation_id, existing_evidence in (
+            self._completion_evidence.items()
+        ):
+            if not message_evidence_overlaps(
+                evidence,
+                existing_evidence,
+            ):
+                continue
+
+            if operation_id in (
+                self._quarantined_completion_evidence
+            ):
+                raise PeripheralOperationValidationError(
+                    "Overlapping completion evidence is quarantined."
+                )
+
+            available = False
+
+        return available
+
+
+    def _release_completion_evidence(
+        self,
+        operation_id: str,
+    ) -> None:
+        """Release completion evidence ownership when permitted."""
+
+        if operation_id in self._quarantined_completion_evidence:
+            return
+
+        self._completion_evidence.pop(
+            operation_id,
+            None,
+        )
+
+        self._completion_deadlines.pop(
+            operation_id,
+            None,
+        )
+
+
+    def _quarantine_completion_evidence(
+        self,
+        operation_id: str,
+    ) -> None:
+        """Retain completion evidence ownership following uncertainty."""
+
+        if operation_id not in self._completion_evidence:
+            return
+
+        self._quarantined_completion_evidence.add(
+            operation_id
+        )
+
+        self._completion_deadlines.pop(
+            operation_id,
+            None,
+        )
+
+
+    def _process_acknowledgment_in_progress(
+        self,
+        correlation_key: AcknowledgmentCorrelationKey,
+        operation_id: str,
+    ) -> None:
+        """Record a nonterminal command acknowledgment."""
+
+        with self._state_lock:
+            record = self._operations[operation_id]
+
+            if record.status != OperationStatus.TRANSMITTED:
+                return
+
+            if self._acknowledgment_registry.is_quarantined(
+                correlation_key
+            ):
+                return
+
+            record.acknowledged_at = datetime.now(timezone.utc)
+            record.status = OperationStatus.ACKNOWLEDGED
+
+
+    def _complete_operation_from_evidence(
+        self,
+        operation_id: str,
+    ) -> None:
+        """Finalize an acknowledged operation with independent evidence."""
+
+        record = self._operations[operation_id]
+
+        if operation_id not in self._resolved_acknowledgments:
+            return
+
+        if record.status not in {
+            OperationStatus.ACKNOWLEDGED,
+            OperationStatus.INDETERMINATE,
+        }:
+            return
+
+        if operation_id not in self._completion_deadlines:
+            return
+
+        if operation_id not in self._observed_completion_evidence:
+            return
+
+        now = datetime.now(timezone.utc)
+
+        record.status = OperationStatus.COMPLETED
+        record.completed_at = now
+        record.finished_at = now
+        record.diagnostic_message = None
+
+        self._completion_deadlines.pop(
+            operation_id,
+            None,
+        )
+
+        self._observed_completion_evidence.pop(
+            operation_id,
+            None,
+        )
+
+        self._release_completion_evidence(
+            operation_id
+        )
+
+
+    def _process_acknowledgment_accepted(
+        self,
+        correlation_key: AcknowledgmentCorrelationKey,
+        operation_id: str,
+    ) -> None:
+        """Process a successful terminal command acknowledgment."""
+
+        with self._state_lock:
+            if operation_id in self._resolved_acknowledgments:
+                return
+
+            record = self._operations[operation_id]
+
+            if record.status not in {
+                OperationStatus.TRANSMITTED,
+                OperationStatus.ACKNOWLEDGED,
+                OperationStatus.INDETERMINATE,
+            }:
+                return
+
+            was_indeterminate = (
+                record.status == OperationStatus.INDETERMINATE
+            )
+
+            completion_mechanism = (
+                self._resolve_completion_mechanism(
+                    record.request
+                )
+            )
+
+            now = datetime.now(timezone.utc)
+
+            if record.acknowledged_at is None:
+                record.acknowledged_at = now
+
+            self._acknowledgment_deadlines.pop(
+                correlation_key,
+                None,
+            )
+
+            self._acknowledgment_registry.release(
+                correlation_key,
+                operation_id,
+            )
+
+            self._resolved_acknowledgments.add(
+                operation_id
+            )
+
+            if completion_mechanism == "acknowledgment":
+                record.status = OperationStatus.COMPLETED
+                record.completed_at = now
+                record.finished_at = now
+                record.diagnostic_message = None
+
+            else:
+                completion_timeout = (
+                    self._resolve_completion_timeout(
+                        record.request
+                    )
+                )
+
+                self._completion_deadlines[
+                    operation_id
+                ] = monotonic() + completion_timeout
+
+                if was_indeterminate:
+                    record.diagnostic_message = (
+                        "Late acknowledgment received; "
+                        "independent completion evidence required."
+                    )
+                else:
+                    record.status = OperationStatus.ACKNOWLEDGED
+                    record.finished_at = None
+                    record.diagnostic_message = None
+
+                self._complete_operation_from_evidence(
+                    operation_id
+                )
+
+
+    def _process_acknowledgment_failed(
+        self,
+        correlation_key,
+        operation_id,
+        result,
+    ) -> None:
+        with self._state_lock:
+            if operation_id in self._resolved_acknowledgments:
+                return
+
+            record = self._operations[operation_id]
+
+            if record.status not in {
+                OperationStatus.TRANSMITTED,
+                OperationStatus.ACKNOWLEDGED,
+                OperationStatus.INDETERMINATE,
+            }:
+                return
+
+            now = datetime.now(timezone.utc)
+
+            if record.acknowledged_at is None:
+                record.acknowledged_at = now
+
+            self._acknowledgment_deadlines.pop(
+                correlation_key,
+                None,
+            )
+
+            self._acknowledgment_registry.release(
+                correlation_key,
+                operation_id,
+            )
+
+            self._resolved_acknowledgments.add(
+                operation_id
+            )
+
+            self._observed_completion_evidence.pop(
+                operation_id,
+                None,
+            )
+
+            self._release_completion_evidence(
+                operation_id
+            )
+
+            record.status = OperationStatus.FAILED
+            record.finished_at = now
+            record.diagnostic_message = (
+                f"Command acknowledgment returned result {result}."
+            )
+
+
+    def _process_acknowledgment_indeterminate(
+        self,
+        correlation_key,
+        operation_id,
+        result,
+    ) -> None:
+        with self._state_lock:
+            if operation_id in self._resolved_acknowledgments:
+                return
+
+            record = self._operations[operation_id]
+
+            if record.status not in {
+                OperationStatus.TRANSMITTED,
+                OperationStatus.ACKNOWLEDGED,
+                OperationStatus.INDETERMINATE,
+            }:
+                return
+
+            now = datetime.now(timezone.utc)
+
+            if record.acknowledged_at is None:
+                record.acknowledged_at = now
+
+            self._acknowledgment_registry.quarantine(
+                correlation_key,
+                operation_id,
+            )
+
+            self._acknowledgment_deadlines.pop(
+                correlation_key,
+                None,
+            )
+
+            self._resolved_acknowledgments.add(
+                operation_id
+            )
+
+            self._quarantine_completion_evidence(
+                operation_id
+            )
+
+            self._observed_completion_evidence.pop(
+                operation_id,
+                None,
+            )
+
+            record.status = OperationStatus.INDETERMINATE
+            record.finished_at = now
+            record.diagnostic_message = (
+                f"Command acknowledgment returned result {result}; "
+                "physical operation outcome is uncertain."
+            )
+
+
+    def _process_acknowledgment_result(
+        self,
+        correlation_key: AcknowledgmentCorrelationKey,
+        operation_id: str,
+        message,
+    ) -> None:
+        """Dispatch a command acknowledgment according to its result."""
+
+        result = message.result
+
+        if result == mavutil.mavlink.MAV_RESULT_IN_PROGRESS:
+            self._process_acknowledgment_in_progress(
+                correlation_key,
+                operation_id,
+            )
+
+        elif result == mavutil.mavlink.MAV_RESULT_ACCEPTED:
+            self._process_acknowledgment_accepted(
+                correlation_key,
+                operation_id,
+            )
+
+        elif result in {
+            mavutil.mavlink.MAV_RESULT_TEMPORARILY_REJECTED,
+            mavutil.mavlink.MAV_RESULT_DENIED,
+            mavutil.mavlink.MAV_RESULT_UNSUPPORTED,
+        }:
+            self._process_acknowledgment_failed(
+                correlation_key,
+                operation_id,
+                result,
+            )
+        elif result in {
+            mavutil.mavlink.MAV_RESULT_FAILED,
+            mavutil.mavlink.MAV_RESULT_CANCELLED,
+        }:
+            self._process_acknowledgment_indeterminate(
+                correlation_key,
+                operation_id,
+                result,
+            )
+
+
+    def _process_acknowledgment(self, message) -> None:
+        """Resolve an incoming acknowledgment to its original operation."""
+
+        if self._status.communication_state != (
+            CommunicationState.CONNECTED
+        ):
+            return
+
+        if self._communication_configuration is None:
+            return
+
+        correlation_key = resolve_acknowledgment_key(
+            message,
+            source_system=(
+                self._communication_configuration.source_system
+            ),
+            source_component=(
+                self._communication_configuration.source_component
+            ),
+        )
+
+        if correlation_key is None:
+            return
+
+        owner = self._acknowledgment_registry.get_owner(
+            correlation_key
+        )
+
+        if owner is None:
+            return
+
+        self._process_acknowledgment_result(
+            correlation_key,
+            owner.operation_id,
+            message,
+        )
+
+
+    def _process_completion_evidence(self, message) -> None:
+        """Evaluate incoming independent operation completion evidence."""
+
+        if self._status.communication_state != (
+            CommunicationState.CONNECTED
+        ):
+            return
+
+        if self._communication is None:
+            return
+
+        if message.get_type() == "COMMAND_ACK":
+            return
+
+        if not self._communication.is_target_system_message(
+            message
+        ):
+            return
+
+        with self._state_lock:
+            for operation_id, evidence in (
+                tuple(self._completion_evidence.items())
+            ):
+                record = self._operations[operation_id]
+
+                if record.status == OperationStatus.INDETERMINATE:
+                    if operation_id not in self._completion_deadlines:
+                        continue
+
+                elif record.status not in {
+                    OperationStatus.TRANSMITTED,
+                    OperationStatus.ACKNOWLEDGED,
+                }:
+                    continue
+
+                if not matches_resolved_message_evidence(
+                    message=message,
+                    evidence=evidence,
+                ):
+                    continue
+
+                self._observed_completion_evidence[
+                    operation_id
+                ] = datetime.now(timezone.utc)
+
+                self._complete_operation_from_evidence(
+                    operation_id
+                )
+
+                break
+
+
     def _process_communication(self) -> None:
         """Execute one peripheral communications processing cycle."""
 
@@ -478,7 +1126,33 @@ class PeripheralManager:
         self._check_heartbeat_timeout()
 
         if message is not None:
+            self._process_acknowledgment(message)
             self._process_peripheral_evidence(message)
+            self._process_completion_evidence(message)
+
+
+    def _cancel_untransmitted_operations(self) -> None:
+        with self._state_lock:
+            now = datetime.now(timezone.utc)
+
+            for operation_id, record in self._operations.items():
+                if record.status not in {
+                    OperationStatus.REQUESTED,
+                    OperationStatus.QUEUED,
+                    OperationStatus.RETRY_PENDING,
+                }:
+                    continue
+
+                record.status = OperationStatus.CANCELLED
+                record.finished_at = now
+                record.diagnostic_message = (
+                    "Peripheral Manager shutdown before transmission."
+                )
+
+                self._prepared_commands.pop(
+                    operation_id,
+                    None,
+                )
 
 
     def _shutdown_communication(self) -> None:
@@ -531,6 +1205,38 @@ class PeripheralManager:
                     diagnostic_message
                 )
 
+    def _resolve_command_correlation_key(
+        self,
+        compiled_command: dict[str, Any],
+    ) -> AcknowledgmentCorrelationKey:
+        """Resolve the correlation identity of an outgoing command."""
+
+        if self._communication is None:
+            raise PeripheralOperationValidationError(
+                "Peripheral communication is not initialized."
+            )
+
+        target_identity = (
+            self._communication.get_target_identity()
+        )
+
+        if target_identity is None:
+            raise PeripheralOperationValidationError(
+                "Flight controller identity is not established."
+            )
+
+        target_system, target_component = target_identity
+
+        if target_system == 0 or target_component == 0:
+            raise PeripheralOperationValidationError(
+                "Flight controller identity is invalid."
+            )
+
+        return AcknowledgmentCorrelationKey(
+            target_system=target_system,
+            target_component=target_component,
+            command_id=compiled_command["command_id"],
+        )
 
     def _process_operation_request(
         self,
@@ -563,6 +1269,27 @@ class PeripheralManager:
                     command_metadata=self._command_metadata,
                 )
             )
+
+            correlation_key = (
+                self._resolve_command_correlation_key(
+                    compiled_command
+                )
+            )
+
+            if self._acknowledgment_registry.is_quarantined(
+                correlation_key
+            ):
+                raise PeripheralOperationValidationError(
+                    "Command acknowledgment correlation "
+                    "is quarantined."
+                )
+
+            with self._state_lock:
+                validate_operation_compatibility(
+                    entry=entry,
+                    request=request,
+                    existing_operations=self._operations.values(),
+                )
 
         except (
             PeripheralOperationValidationError,
@@ -618,6 +1345,365 @@ class PeripheralManager:
             self._request_queue.task_done()
 
 
+    def _validate_scheduled_operation(
+        self,
+        request: PeripheralOperationRequest,
+    ) -> None:
+        """Revalidate an operation immediately before transmission."""
+
+        entry = self._registry.get(
+            request.aircraft_peripheral_id
+        )
+
+        if entry is None:
+            raise PeripheralOperationValidationError(
+                "Unknown aircraft peripheral."
+            )
+
+        if (
+            self._status.communication_state
+            != CommunicationState.CONNECTED
+        ):
+            raise PeripheralOperationValidationError(
+                "Peripheral communication is not connected."
+            )
+
+        validate_peripheral_eligibility(entry)
+
+        with self._state_lock:
+            validate_operation_compatibility(
+                entry=entry,
+                request=request,
+                existing_operations=self._operations.values(),
+            )
+
+
+    def _prepare_scheduled_command(
+        self,
+        request: PeripheralOperationRequest,
+        compiled_command: dict[str, Any],
+    ) -> tuple[
+        AcknowledgmentCorrelationKey,
+        dict[str, Any],
+    ] | None:
+        """Prepare an eligible queued command for transmission."""
+
+        self._validate_scheduled_operation(request)
+
+        correlation_key = (
+            self._resolve_command_correlation_key(
+                compiled_command
+            )
+        )
+
+        if self._acknowledgment_registry.is_quarantined(
+            correlation_key
+        ):
+            raise PeripheralOperationValidationError(
+                "Command acknowledgment correlation "
+                "is quarantined."
+            )
+
+        if self._acknowledgment_registry.get_owner(
+            correlation_key
+        ) is not None:
+            return None
+
+        native_command = prepare_native_command(
+            compiled_command=compiled_command,
+            target_system=correlation_key.target_system,
+            target_component=correlation_key.target_component,
+        )
+
+        return correlation_key, native_command
+
+    def _reject_scheduled_operation(
+        self,
+        operation_id: str,
+        diagnostic_message: str,
+    ) -> None:
+        """Reject a queued operation before transmission."""
+
+        with self._state_lock:
+            record = self._operations[operation_id]
+
+            record.status = OperationStatus.REJECTED
+            record.diagnostic_message = diagnostic_message
+            record.finished_at = datetime.now(timezone.utc)
+
+            self._prepared_commands.pop(
+                operation_id,
+                None,
+            )
+
+    def _acquire_scheduled_command(
+        self,
+        operation_id: str,
+        correlation_key: AcknowledgmentCorrelationKey,
+    ) -> bool:
+        """Acquire correlation ownership before transmission."""
+
+        if self._stop_event.is_set():
+            return False
+
+        return self._acknowledgment_registry.acquire(
+            correlation_key,
+            operation_id,
+        )
+
+
+    def _resolve_acknowledgment_timeout(
+        self,
+        request: PeripheralOperationRequest,
+    ) -> float:
+        """Resolve the acknowledgment timeout from the Peripheral Profile."""
+
+        entry = self._registry[
+            request.aircraft_peripheral_id
+        ]
+
+        operation = entry.installation.profile[
+            "operations"
+        ][request.operation_name]
+
+        return float(
+            operation["runtime"][
+                "acknowledgment_timeout_seconds"
+            ]
+        )
+
+
+    def _transmit_scheduled_command(
+        self,
+        operation_id: str,
+        correlation_key: AcknowledgmentCorrelationKey,
+        native_command: dict[str, Any],
+    ) -> None:
+        """Transmit a queued command with established correlation ownership."""
+
+        communication_failure = None
+
+        with self._state_lock:
+            if self._stop_event.is_set():
+                self._acknowledgment_registry.release(
+                    correlation_key,
+                    operation_id,
+                )
+
+                self._release_completion_evidence(
+                    operation_id
+                )
+
+                return
+
+            record = self._operations[operation_id]
+
+            acknowledgment_timeout = (
+                self._resolve_acknowledgment_timeout(
+                    record.request
+                )
+            )
+
+            try:
+                self._communication.transmit_command(
+                    native_command
+                )
+
+            except PeripheralTransportUnavailableError as exc:
+                self._acknowledgment_registry.release(
+                    correlation_key,
+                    operation_id,
+                )
+
+                self._release_completion_evidence(
+                    operation_id
+                )
+
+                record.status = OperationStatus.REJECTED
+                record.diagnostic_message = str(exc)
+                record.finished_at = datetime.now(timezone.utc)
+
+                communication_failure = str(exc)
+
+            except Exception as exc:
+                self._acknowledgment_registry.quarantine(
+                    correlation_key,
+                    operation_id,
+                )
+
+                self._quarantine_completion_evidence(
+                    operation_id
+                )
+
+                record.attempt_count += 1
+                record.status = OperationStatus.INDETERMINATE
+                record.diagnostic_message = (
+                    f"{type(exc).__name__}: {exc}"
+                )
+                record.finished_at = datetime.now(timezone.utc)
+
+                communication_failure = (
+                    record.diagnostic_message
+                )
+
+            else:
+                self._acknowledgment_deadlines[
+                    correlation_key
+                ] = monotonic() + acknowledgment_timeout
+
+                record.attempt_count += 1
+                record.transmitted_at = datetime.now(timezone.utc)
+                record.status = OperationStatus.TRANSMITTED
+
+            self._prepared_commands.pop(
+                operation_id,
+                None,
+            )
+
+        if communication_failure is not None:
+            self._handle_communication_loss(
+                communication_failure
+            )
+
+
+    def _process_scheduled_operations(self) -> None:
+        """Process queued operations in scheduling order."""
+
+        for operation_id in tuple(self._prepared_commands):
+            if self._stop_event.is_set():
+                return
+
+            with self._state_lock:
+                record = self._operations[operation_id]
+                request = record.request
+
+                compiled_command = (
+                    self._prepared_commands[operation_id]
+                )
+
+            try:
+                prepared = self._prepare_scheduled_command(
+                    request,
+                    compiled_command,
+                )
+
+                completion_evidence = (
+                    self._resolve_completion_evidence(record)
+                )
+
+                evidence_available = (
+                    self._completion_evidence_available(
+                        completion_evidence
+                    )
+                )
+
+            except PeripheralOperationValidationError as exc:
+                self._reject_scheduled_operation(
+                    operation_id,
+                    str(exc),
+                )
+                continue
+
+            if prepared is None or not evidence_available:
+                continue
+
+            correlation_key, native_command = prepared
+
+            if not self._acquire_scheduled_command(
+                operation_id,
+                correlation_key,
+            ):
+                continue
+
+            if completion_evidence is not None:
+                self._completion_evidence[
+                    operation_id
+                ] = completion_evidence
+
+            self._transmit_scheduled_command(
+                operation_id,
+                correlation_key,
+                native_command,
+            )
+
+
+    def _expire_acknowledgment_deadlines(self) -> None:
+        now = monotonic()
+
+        for correlation_key, deadline in tuple(
+            self._acknowledgment_deadlines.items()
+        ):
+            if now < deadline:
+                continue
+
+            owner = self._acknowledgment_registry.get_owner(
+                correlation_key
+            )
+
+            if owner is None:
+                raise RuntimeError(
+                    "Acknowledgment deadline has no correlation owner."
+                )
+
+            with self._state_lock:
+                operation_id = owner.operation_id
+                record = self._operations[operation_id]
+
+                self._acknowledgment_registry.quarantine(
+                    correlation_key,
+                    operation_id,
+                )
+
+                self._quarantine_completion_evidence(
+                    operation_id
+                )
+
+                self._observed_completion_evidence.pop(
+                    operation_id,
+                    None,
+                )
+
+                record.status = OperationStatus.INDETERMINATE
+                record.diagnostic_message = (
+                    "Command acknowledgment deadline expired."
+                )
+                record.finished_at = datetime.now(timezone.utc)
+
+                del self._acknowledgment_deadlines[
+                    correlation_key
+                ]
+
+
+    def _expire_completion_deadlines(self) -> None:
+        """Quarantine operations whose completion deadlines have expired."""
+
+        now = monotonic()
+
+        with self._state_lock:
+            for operation_id, deadline in tuple(
+                self._completion_deadlines.items()
+            ):
+                if now < deadline:
+                    continue
+
+                record = self._operations[operation_id]
+
+                self._quarantine_completion_evidence(
+                    operation_id
+                )
+
+                self._observed_completion_evidence.pop(
+                    operation_id,
+                    None,
+                )
+
+                record.status = OperationStatus.INDETERMINATE
+                record.finished_at = datetime.now(timezone.utc)
+                record.diagnostic_message = (
+                    "Independent completion evidence deadline expired."
+                )
+
+
     def _run(self) -> None:
         """Execute the dedicated Peripheral Manager worker."""
 
@@ -636,9 +1722,12 @@ class PeripheralManager:
                     self._status.manager_state = ManagerState.RUNNING
 
             while not self._stop_event.is_set():
+                self._expire_acknowledgment_deadlines()
+                self._expire_completion_deadlines()
                 self._process_communication()
                 self._expire_peripheral_evidence()
                 self._process_operation_requests()
+                self._process_scheduled_operations()
 
                 self._stop_event.wait(timeout=0.1)
 

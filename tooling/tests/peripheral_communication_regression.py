@@ -1,13 +1,25 @@
 """Regression tests for independent peripheral communications."""
 
 import unittest
+import socket
+
 from unittest.mock import Mock, patch
 
 from time import monotonic, sleep
+from importlib import import_module
 
 from pymavlink import mavutil
 
 from app.navproxy.peripheral.manager import PeripheralManager
+
+from app.navproxy.peripheral.transport_writer import (
+    PeripheralTransportUnavailableError,
+    PeripheralTransmissionUncertainError,
+)
+
+from app.navproxy.peripheral.communication import (
+    PeripheralCommunication,
+)
 
 from app.navproxy.peripheral.models import (
     PeripheralCommunicationConfiguration,
@@ -158,6 +170,171 @@ class PeripheralCommunicationRegressionTests(unittest.TestCase):
             autoreconnect=False,
             retries=1,
         )
+
+
+    def test_mavlink2_protocol_isolation(self):
+        original_dialect = mavutil.mavlink
+        original_dialect_name = mavutil.current_dialect
+        original_wire_version = (
+            mavutil.mavlink.WIRE_PROTOCOL_VERSION
+        )
+
+        self.connection.recv_match.return_value = (
+            self.build_heartbeat()
+        )
+
+        self.manager.start()
+
+        self.wait_for_communication_state(
+            CommunicationState.CONNECTED
+        )
+
+        self.assertEqual(
+            self.connection.WIRE_PROTOCOL_VERSION,
+            "2.0",
+        )
+
+        self.assertEqual(
+            self.connection.mav.srcSystem,
+            255,
+        )
+
+        self.assertEqual(
+            self.connection.mav.srcComponent,
+            191,
+        )
+
+        self.assertFalse(
+            self.connection.first_byte
+        )
+
+        self.assertEqual(
+            type(self.connection.mav).__module__,
+            f"pymavlink.dialects.v20.{original_dialect_name}",
+        )
+
+        self.assertIs(
+            mavutil.mavlink,
+            original_dialect,
+        )
+
+        self.assertEqual(
+            mavutil.current_dialect,
+            original_dialect_name,
+        )
+
+        self.assertEqual(
+            mavutil.mavlink.WIRE_PROTOCOL_VERSION,
+            original_wire_version,
+        )
+
+
+    def test_encoder_initialization_failure(self):
+        communication = PeripheralCommunication(
+            self.configuration
+        )
+
+        dialect = Mock()
+        dialect.MAVLink.side_effect = RuntimeError(
+            "Encoder initialization failed"
+        )
+
+        with patch(
+            "app.navproxy.peripheral.communication.import_module",
+            return_value=dialect,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Encoder initialization failed",
+            ):
+                communication.open()
+
+        self.assertFalse(communication.is_open())
+        self.connection.close.assert_called_once()
+
+
+    def test_native_command_transmission(self):
+        communication = PeripheralCommunication(
+            self.configuration
+        )
+
+        self.addCleanup(communication.close)
+
+        port = Mock(spec=socket.socket)
+        port.type = socket.SOCK_STREAM
+        port.fileno.return_value = 10
+        port.gettimeout.return_value = 0.0
+        port.send.side_effect = len
+
+        self.connection.port = port
+
+        communication.open()
+
+        native_command = {
+            "message": "COMMAND_LONG",
+            "target_system": 1,
+            "target_component": 1,
+            "command": 181,
+            "confirmation": 0,
+            "param1": 2.0,
+            "param2": 1.0,
+            "param3": 0.0,
+            "param4": 0.0,
+            "param5": 0.0,
+            "param6": 0.0,
+            "param7": 0.0,
+        }
+
+        communication.transmit_command(native_command)
+
+        port.send.assert_called_once()
+
+        packet = port.send.call_args.args[0]
+
+        self.assertEqual(packet[0], 0xFD)
+
+        dialect = import_module(
+            f"pymavlink.dialects.v20.{mavutil.current_dialect}"
+        )
+
+        decoder = dialect.MAVLink(None)
+        message = decoder.parse_char(packet)
+
+        self.assertIsNotNone(message)
+        self.assertEqual(message.get_type(), "COMMAND_LONG")
+        self.assertEqual(message.get_srcSystem(), 255)
+        self.assertEqual(message.get_srcComponent(), 191)
+
+        for field, value in native_command.items():
+            if field != "message":
+                self.assertEqual(
+                    getattr(message, field),
+                    value,
+                )
+
+        port.send.reset_mock()
+        port.send.side_effect = OSError(
+            "Simulated transmission failure"
+        )
+
+        with self.assertRaises(
+            PeripheralTransmissionUncertainError
+        ):
+            communication.transmit_command(native_command)
+
+        port.send.assert_called_once()
+
+        port.send.reset_mock()
+        port.send.side_effect = None
+
+        self.connection.port = None
+
+        with self.assertRaises(
+            PeripheralTransportUnavailableError
+        ):
+            communication.transmit_command(native_command)
+
+        port.send.assert_not_called()
 
 
     def test_connection_without_heartbeat(self):

@@ -5,10 +5,18 @@ from __future__ import annotations
 import select
 import socket
 
+from importlib import import_module
+from typing import Any
+
 from pymavlink import mavutil
 
 from app.navproxy.peripheral.models import (
     PeripheralCommunicationConfiguration,
+)
+
+from app.navproxy.peripheral.transport_writer import (
+    PeripheralTransportWriter,
+    PeripheralTransportUnavailableError,
 )
 
 
@@ -32,13 +40,45 @@ class PeripheralCommunication:
                 "Peripheral communication is already open."
             )
 
-        self._connection = mavutil.mavlink_connection(
+        dialect = import_module(
+            f"pymavlink.dialects.v20.{mavutil.current_dialect}"
+        )
+
+        connection = mavutil.mavlink_connection(
             self._configuration.connection_string,
             source_system=self._configuration.source_system,
             source_component=self._configuration.source_component,
             autoreconnect=False,
             retries=1,
         )
+
+        try:
+            connection.mav = dialect.MAVLink(
+                PeripheralTransportWriter(connection),
+                srcSystem=self._configuration.source_system,
+                srcComponent=self._configuration.source_component,
+            )
+
+            connection.mav.robust_parsing = (
+                connection.robust_parsing
+            )
+
+            connection.WIRE_PROTOCOL_VERSION = (
+                dialect.WIRE_PROTOCOL_VERSION
+            )
+
+            connection.first_byte = False
+
+        except Exception:
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+            raise
+
+        self._connection = connection
+
 
     def close(self) -> None:
         """Release the independent MAVLink connection."""
@@ -54,6 +94,40 @@ class PeripheralCommunication:
 
         return self._connection is not None
 
+    def transmit_command(
+        self,
+        native_command: dict[str, Any],
+    ) -> None:
+        """Transmit a prepared native MAVLink command."""
+
+        if self._connection is None:
+            raise PeripheralTransportUnavailableError(
+                "Peripheral communication is not open."
+            )
+
+        if self._connection.WIRE_PROTOCOL_VERSION != "2.0":
+            raise PeripheralTransportUnavailableError(
+                "Peripheral transmission requires MAVLink 2."
+            )
+
+        if native_command.get("message") != "COMMAND_LONG":
+            raise ValueError(
+                "Unsupported native peripheral command message."
+            )
+
+        self._connection.mav.command_long_send(
+            target_system=native_command["target_system"],
+            target_component=native_command["target_component"],
+            command=native_command["command"],
+            confirmation=native_command["confirmation"],
+            param1=native_command["param1"],
+            param2=native_command["param2"],
+            param3=native_command["param3"],
+            param4=native_command["param4"],
+            param5=native_command["param5"],
+            param6=native_command["param6"],
+            param7=native_command["param7"],
+        )
 
     def receive_message(self) -> mavutil.mavlink.MAVLink_message | None:
         """Receive the next available MAVLink message without blocking."""
@@ -143,6 +217,19 @@ class PeripheralCommunication:
             and source_component == self._target_component
         )
 
+    def get_target_identity(self) -> tuple[int, int] | None:
+        """Return the established flight controller identity."""
+
+        if (
+            self._target_system is None
+            or self._target_component is None
+        ):
+            return None
+
+        return (
+            self._target_system,
+            self._target_component,
+        )
 
     def is_target_system_message(
         self,

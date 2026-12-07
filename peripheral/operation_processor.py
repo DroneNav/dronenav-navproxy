@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterable
 
 from app.navproxy.peripheral.configuration_loader import (
     thaw_configuration,
@@ -17,15 +17,22 @@ from app.navproxy.tooling.compile_command import (
     compile_command,
 )
 
+from app.navproxy.tooling.emit_command_long import (
+    emit_command_long,
+    CommandLongEmissionError,
+)
+
 from app.navproxy.peripheral.models import (
     PeripheralRegistryEntry,
     PeripheralOperationRequest,
+    PeripheralOperationRecord,
 )
 
 from app.navproxy.peripheral.peripheral_constants import (
     ConfigurationStatus,
     AvailabilityStatus,
     VerificationStatus,
+    OperationStatus,
 )
 
 from app.navproxy.peripheral.profile_validator import (
@@ -80,6 +87,77 @@ def validate_peripheral_eligibility(
         raise PeripheralOperationValidationError(
             "Safety Critical peripheral requires positive verification."
         )
+
+
+def validate_operation_compatibility(
+    *,
+    entry: PeripheralRegistryEntry,
+    request: PeripheralOperationRequest,
+    existing_operations: Iterable[PeripheralOperationRecord],
+) -> None:
+    """Validate compatibility with existing peripheral operations."""
+
+    profile = entry.installation.profile
+
+    operation = profile["operations"][request.operation_name]
+
+    incompatible_operations = operation["runtime"].get(
+        "incompatible_operations",
+        (),
+    )
+
+    outstanding_statuses = {
+        OperationStatus.QUEUED,
+        OperationStatus.TRANSMITTED,
+        OperationStatus.ACKNOWLEDGED,
+        OperationStatus.RETRY_PENDING,
+    }
+
+    for record in existing_operations:
+        existing_request = record.request
+
+        if existing_request.operation_id == request.operation_id:
+            continue
+
+        if (
+            existing_request.aircraft_peripheral_id
+            != request.aircraft_peripheral_id
+        ):
+            continue
+
+        if (
+            entry.installation.safety_critical
+            and record.status == OperationStatus.INDETERMINATE
+        ):
+            raise PeripheralOperationValidationError(
+                "Safety Critical peripheral has an "
+                "unresolved operation outcome."
+            )
+
+        if record.status not in outstanding_statuses:
+            continue
+
+        existing_operation = profile["operations"][
+            existing_request.operation_name
+        ]
+
+        existing_incompatible_operations = (
+            existing_operation["runtime"].get(
+                "incompatible_operations",
+                (),
+            )
+        )
+
+        if (
+            existing_request.operation_name
+            in incompatible_operations
+            or request.operation_name
+            in existing_incompatible_operations
+        ):
+            raise PeripheralOperationValidationError(
+                "Incompatible peripheral operation "
+                "is outstanding."
+            )
 
 
 def prepare_operation(
@@ -145,5 +223,27 @@ def prepare_operation(
     )
 
     return validated_parameters, compiled_command
+
+
+def prepare_native_command(
+    *,
+    compiled_command: dict[str, Any],
+    target_system: int,
+    target_component: int,
+) -> dict[str, Any]:
+    """Prepare a native command for initial transmission."""
+
+    try:
+        return emit_command_long(
+            compiled_command,
+            target_system=target_system,
+            target_component=target_component,
+            confirmation=0,
+        )
+
+    except CommandLongEmissionError as exc:
+        raise PeripheralOperationValidationError(
+            str(exc)
+        ) from exc
 
 
