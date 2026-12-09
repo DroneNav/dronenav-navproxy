@@ -9,6 +9,8 @@ import signal
 from .execution_service import run_navproxy_process
 from .reusable_execution_service import run_reusable_navproxy_process
 from .settings import DEFAULT_FLIGHT_SECONDS, DEFAULT_PREFLIGHT_SECONDS
+from .peripheral.lifecycle import initialize_peripheral_manager
+from .exceptions import NavproxyShutdown
 
 
 def _parse_arguments() -> argparse.Namespace:
@@ -49,10 +51,6 @@ def _parse_arguments() -> argparse.Namespace:
         help="NAVProxy execution profile. Default: scheduled.",
     )
     return parser.parse_args()
-
-
-class NavproxyShutdown(Exception):
-    """Requested termination of the NAVProxy process."""
 
 
 def handle_shutdown_signal(signum, frame):
@@ -100,21 +98,80 @@ def main() -> None:
 
     arguments = _parse_arguments()
 
-    if arguments.execution_mode == "reusable":
-        run_reusable_navproxy_process(
-            flight_execution_id=arguments.flight_execution_id,
+    peripheral_manager = None
+
+    try:
+        peripheral_manager = initialize_peripheral_manager(
             flight_id=arguments.flight_id,
-            preflight_seconds=arguments.preflight_seconds,
-            flight_seconds=arguments.flight_seconds,
         )
-    else:
-        run_navproxy_process(
-            flight_execution_id=arguments.flight_execution_id,
-            flight_id=arguments.flight_id,
-            preflight_seconds=arguments.preflight_seconds,
-            flight_seconds=arguments.flight_seconds,
-            connection_string=arguments.connection,
-        )
+
+        if peripheral_manager is not None:
+            previous_signal_mask = signal.pthread_sigmask(
+                signal.SIG_BLOCK,
+                {
+                    signal.SIGINT,
+                    signal.SIGTERM,
+                    signal.SIGHUP,
+                    signal.SIGQUIT,
+                },
+            )
+
+            try:
+                peripheral_manager.start()
+
+            except NavproxyShutdown:
+                raise
+
+            except Exception:
+                logging.exception(
+                    "Peripheral Manager startup failed."
+                )
+
+            finally:
+                signal.pthread_sigmask(
+                    signal.SIG_SETMASK,
+                    previous_signal_mask,
+                )
+
+        if arguments.execution_mode == "reusable":
+            run_reusable_navproxy_process(
+                flight_execution_id=arguments.flight_execution_id,
+                flight_id=arguments.flight_id,
+                preflight_seconds=arguments.preflight_seconds,
+                flight_seconds=arguments.flight_seconds,
+                peripheral_manager=peripheral_manager,
+            )
+        else:
+            run_navproxy_process(
+                flight_execution_id=arguments.flight_execution_id,
+                flight_id=arguments.flight_id,
+                preflight_seconds=arguments.preflight_seconds,
+                flight_seconds=arguments.flight_seconds,
+                connection_string=arguments.connection,
+                peripheral_manager=peripheral_manager,
+            )
+
+    finally:
+        for shutdown_signal in (
+            signal.SIGINT,
+            signal.SIGTERM,
+            signal.SIGHUP,
+            signal.SIGQUIT,
+        ):
+            signal.signal(
+                shutdown_signal,
+                signal.SIG_IGN,
+            )
+
+        if peripheral_manager is not None:
+            try:
+                peripheral_manager.stop()
+
+            except Exception:
+                logging.exception(
+                    "Peripheral Manager shutdown failed."
+                )
+
 
 if __name__ == "__main__":
     main()

@@ -8,11 +8,14 @@ import os
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone, timedelta
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import requests
 import time
 import math
+
+if TYPE_CHECKING:
+    from .peripheral.manager import PeripheralManager
 
 from .actual_path_sampler import ActualPathSampler
 from .actual_path_service import (
@@ -232,6 +235,7 @@ def run_navproxy_process(
     preflight_seconds: int = DEFAULT_PREFLIGHT_SECONDS,
     flight_seconds: int = DEFAULT_FLIGHT_SECONDS,
     connection_string: str | None = None,
+    peripheral_manager: PeripheralManager | None = None,
 ) -> None:
     """Run one NAVProxy-controlled scheduled flight."""
 
@@ -257,6 +261,7 @@ def run_navproxy_process(
                 preflight_seconds=preflight_seconds,
                 flight_seconds=flight_seconds,
                 connection_string=connection_string,
+                peripheral_manager=peripheral_manager,
             )
         finally:
             try:
@@ -341,6 +346,7 @@ def _execute_flight_execution(
     preflight_seconds: int = DEFAULT_PREFLIGHT_SECONDS,
     flight_seconds: int = DEFAULT_FLIGHT_SECONDS,
     connection_string: str | None = None,
+    peripheral_manager: PeripheralManager | None = None,
 ) -> FlightExecutionResult:
     """Run one NAVProxy-controlled scheduled flight."""
 

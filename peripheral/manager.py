@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from queue import Empty, Queue
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -82,6 +84,9 @@ from app.navproxy.tooling.compile_command import (
     validate_metadata,
     CommandValidationError,
 )
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class PeripheralManager:
@@ -245,6 +250,25 @@ class PeripheralManager:
                     CommunicationState.NOT_REQUIRED
                 )
 
+        LOGGER.info(
+            "Peripheral configuration loaded: "
+            "aircraft=%s peripherals=%s communication_required=%s",
+            self._aircraft_id,
+            len(registry),
+            communication_required,
+        )
+
+        for peripheral_id, entry in registry.items():
+            LOGGER.info(
+                "Peripheral configuration: "
+                "aircraft=%s peripheral=%s status=%s diagnostic=%s",
+                self._aircraft_id,
+                peripheral_id,
+                entry.runtime_status.configuration_status,
+                entry.runtime_status.diagnostic_message,
+            )
+
+
     def _initialize_command_metadata(self) -> None:
         """Load and validate declarative command metadata."""
 
@@ -261,12 +285,17 @@ class PeripheralManager:
 
         self._command_metadata = metadata
 
+
     def _initialize_communication(self) -> None:
         """Initialize independent peripheral communications."""
 
         if self._status.communication_state == (
             CommunicationState.NOT_REQUIRED
         ):
+            LOGGER.info(
+                "Peripheral communication not required: aircraft=%s",
+                self._aircraft_id,
+            )
             return
 
         if self._communication_configuration is None:
@@ -276,10 +305,21 @@ class PeripheralManager:
                     "has not been supplied."
                 )
 
+            LOGGER.warning(
+                "Peripheral communication required but not configured: "
+                "aircraft=%s",
+                self._aircraft_id,
+            )
+
             return
 
         self._communication = PeripheralCommunication(
             self._communication_configuration
+        )
+
+        LOGGER.info(
+            "Peripheral communication initialized: aircraft=%s",
+            self._aircraft_id,
         )
 
 
@@ -296,6 +336,8 @@ class PeripheralManager:
             return
 
         with self._state_lock:
+            previous_state = self._status.communication_state
+
             self._status.communication_state = (
                 CommunicationState.CONNECTING
             )
@@ -314,6 +356,14 @@ class PeripheralManager:
                     CommunicationState.RECONNECTING
                 )
                 self._status.communication_diagnostic_message = str(exc)
+
+            if previous_state != CommunicationState.RECONNECTING:
+                LOGGER.warning(
+                    "Peripheral communication connection failed: "
+                    "aircraft=%s diagnostic=%s",
+                    self._aircraft_id,
+                    exc,
+                )
 
             return
 
@@ -483,6 +533,13 @@ class PeripheralManager:
                     observed_at=observed_at,
                 )
 
+        LOGGER.warning(
+            "Peripheral communication lost: "
+            "aircraft=%s diagnostic=%s",
+            self._aircraft_id,
+            diagnostic_message,
+        )
+
 
     def _process_heartbeat(
         self,
@@ -500,6 +557,8 @@ class PeripheralManager:
         self._last_heartbeat_monotonic = observed_monotonic
 
         observed_at = datetime.now(timezone.utc)
+        connection_established = False
+        connection_recovered = False
 
         with self._state_lock:
             self._status.last_heartbeat_at = observed_at
@@ -507,6 +566,11 @@ class PeripheralManager:
             if self._status.communication_state != (
                 CommunicationState.CONNECTED
             ):
+                connection_established = True
+                connection_recovered = (
+                    self._status.last_connection_at is not None
+                )
+
                 self._status.communication_state = (
                     CommunicationState.CONNECTED
                 )
@@ -524,6 +588,13 @@ class PeripheralManager:
                     observed_monotonic=observed_monotonic,
                     observed_at=observed_at,
                 )
+
+        if connection_established:
+            LOGGER.info(
+                "Peripheral communication %s: aircraft=%s",
+                "recovered" if connection_recovered else "established",
+                self._aircraft_id,
+            )
 
 
     def _check_heartbeat_timeout(self) -> None:
@@ -2090,6 +2161,11 @@ class PeripheralManager:
                     timezone.utc
                 )
 
+            LOGGER.info(
+                "Peripheral Manager worker started: aircraft=%s",
+                self._aircraft_id,
+            )
+
             self._initialize_configuration()
             self._initialize_command_metadata()
             self._initialize_communication()
@@ -2097,6 +2173,14 @@ class PeripheralManager:
             with self._state_lock:
                 if self._status.manager_state == ManagerState.STARTING:
                     self._status.manager_state = ManagerState.RUNNING
+
+            LOGGER.info(
+                "Peripheral Manager initialization completed: "
+                "aircraft=%s state=%s communication=%s",
+                self._aircraft_id,
+                self.get_status().manager_state,
+                self.get_status().communication_state,
+            )
 
             while not self._stop_event.is_set():
                 self._expire_acknowledgment_deadlines()
@@ -2114,6 +2198,11 @@ class PeripheralManager:
                 self._status.manager_state = ManagerState.FAILED
                 self._status.diagnostic_message = str(exc)
 
+            LOGGER.exception(
+                "Peripheral Manager worker failed: aircraft=%s",
+                self._aircraft_id,
+            )
+
         finally:
             try:
                 self._shutdown_communication()
@@ -2128,6 +2217,11 @@ class PeripheralManager:
                             f"{type(exc).__name__}: {exc}"
                         )
 
+                LOGGER.exception(
+                    "Peripheral Manager cleanup failed: aircraft=%s",
+                    self._aircraft_id,
+                )
+
             finally:
                 with self._state_lock:
                     if self._status.manager_state != ManagerState.FAILED:
@@ -2136,6 +2230,18 @@ class PeripheralManager:
                     self._status.stopped_at = datetime.now(
                         timezone.utc
                     )
+
+                status = self.get_status()
+
+                LOGGER.info(
+                    "Peripheral Manager worker terminated: "
+                    "aircraft=%s state=%s communication=%s "
+                    "diagnostic=%s",
+                    self._aircraft_id,
+                    status.manager_state,
+                    status.communication_state,
+                    status.diagnostic_message,
+                )
 
 
     def get_status(self) -> PeripheralManagerRuntimeStatus:

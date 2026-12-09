@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import requests
 
@@ -13,6 +13,9 @@ from app.config.constants import (
 from .fc_adapters.ardupilot import (
     verify_obstacle_avoidance_configuration,
 )
+
+if TYPE_CHECKING:
+    from .peripheral.manager import PeripheralManager
 
 from .reusable_simulator import ReusableFlightSimulator
 
@@ -69,6 +72,7 @@ def run_reusable_navproxy_process(
     flight_id: str,
     preflight_seconds: int,
     flight_seconds: int,
+    peripheral_manager: PeripheralManager | None = None,
 ) -> None:
     """Run one reusable NAVProxy flight process."""
 
