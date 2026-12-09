@@ -12,6 +12,10 @@ from .settings import DEFAULT_FLIGHT_SECONDS, DEFAULT_PREFLIGHT_SECONDS
 from .peripheral.lifecycle import initialize_peripheral_manager
 from .exceptions import NavproxyShutdown
 
+from app.services.flight_plan_notification_service import (
+    drain_pending_notifications,
+)
+
 
 def _parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -171,6 +175,8 @@ def main() -> None:
                 logging.exception(
                     "Peripheral Manager shutdown failed."
                 )
+
+        drain_pending_notifications()
 
 
 if __name__ == "__main__":

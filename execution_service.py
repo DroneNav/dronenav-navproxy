@@ -47,7 +47,9 @@ from .queue_navigation import (
     get_flight_intersection_hold_position,
     calculate_intersection_queue_coordinate,
 )
-from .drupal_update_status import notify_flight_plan_status
+from app.services.flight_plan_notification_service import (
+    notify_flight_plan_status,
+)
 from .flight_log_service import (
     FlightProcessContext,
     append_flight_log,
