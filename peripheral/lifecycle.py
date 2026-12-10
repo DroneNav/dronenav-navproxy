@@ -15,6 +15,7 @@ from ..settings import (
 )
 
 from .manager import PeripheralManager
+from .control_worker import PeripheralControlWorker
 from .models import PeripheralCommunicationConfiguration
 
 
@@ -70,4 +71,17 @@ def initialize_peripheral_manager(
             flight_id,
         )
         return None
+
+
+def initialize_peripheral_control_worker(
+    flight_execution_id: str,
+    manager: PeripheralManager,
+) -> PeripheralControlWorker:
+    """Initialize peripheral control for the root FER."""
+
+    return PeripheralControlWorker(
+        flight_execution_id=flight_execution_id,
+        manager=manager,
+    )
+
 

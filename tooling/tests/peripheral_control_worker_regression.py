@@ -8,6 +8,9 @@ from unittest.mock import Mock, patch
 from app.navproxy.peripheral.control_worker import (
     PeripheralControlWorker,
 )
+from app.navproxy.peripheral.peripheral_constants import (
+    ManagerState,
+)
 
 
 class PeripheralControlWorkerRegressionTests(
@@ -28,6 +31,10 @@ class PeripheralControlWorkerRegressionTests(
         dispatch,
     ):
         manager = Mock()
+
+        manager.get_status.return_value = SimpleNamespace(
+            manager_state=ManagerState.RUNNING,
+        )
 
         worker = PeripheralControlWorker(
             "test-execution",

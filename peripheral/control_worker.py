@@ -9,6 +9,7 @@ from threading import Event, Thread
 from .control_consumer import PeripheralControlConsumer
 from .message_handler import dispatch_operation_request
 from .manager import PeripheralManager
+from .peripheral_constants import ManagerState
 
 
 LOGGER = logging.getLogger(__name__)
@@ -61,6 +62,20 @@ class PeripheralControlWorker:
         )
 
         try:
+            while not self._stop_event.is_set():
+                state = self._manager.get_status().manager_state
+
+                if state == ManagerState.RUNNING:
+                    break
+
+                if state != ManagerState.STARTING:
+                    return
+
+                self._stop_event.wait(0.1)
+
+            if self._stop_event.is_set():
+                return
+
             consumer.connect()
 
             LOGGER.info(

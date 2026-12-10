@@ -9,7 +9,10 @@ import signal
 from .execution_service import run_navproxy_process
 from .reusable_execution_service import run_reusable_navproxy_process
 from .settings import DEFAULT_FLIGHT_SECONDS, DEFAULT_PREFLIGHT_SECONDS
-from .peripheral.lifecycle import initialize_peripheral_manager
+from .peripheral.lifecycle import (
+    initialize_peripheral_manager,
+    initialize_peripheral_control_worker,
+)
 from .exceptions import NavproxyShutdown
 
 from app.services.flight_plan_notification_service import (
@@ -103,6 +106,7 @@ def main() -> None:
     arguments = _parse_arguments()
 
     peripheral_manager = None
+    peripheral_control_worker = None
 
     try:
         peripheral_manager = initialize_peripheral_manager(
@@ -122,7 +126,16 @@ def main() -> None:
 
             try:
                 peripheral_manager.start()
+                peripheral_control_worker = (
+                    initialize_peripheral_control_worker(
+                        flight_execution_id=(
+                            arguments.flight_execution_id
+                        ),
+                        manager=peripheral_manager,
+                    )
+                )
 
+                peripheral_control_worker.start()
             except NavproxyShutdown:
                 raise
 
@@ -166,6 +179,15 @@ def main() -> None:
                 shutdown_signal,
                 signal.SIG_IGN,
             )
+
+        if peripheral_control_worker is not None:
+            try:
+                peripheral_control_worker.stop()
+
+            except Exception:
+                logging.exception(
+                    "Peripheral Control Worker shutdown failed."
+                )
 
         if peripheral_manager is not None:
             try:
