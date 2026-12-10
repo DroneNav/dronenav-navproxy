@@ -2299,15 +2299,18 @@ class PeripheralManager:
         aircraft_peripheral_id: str,
         operation_name: str,
         operation_parameters: dict[str, Any],
+        *,
+        operation_id: str | None = None,
+        requested_at: datetime | None = None,
     ) -> str:
         """Submit an asynchronous peripheral operation request."""
 
         request = PeripheralOperationRequest(
-            operation_id=str(uuid4()),
+            operation_id=operation_id or str(uuid4()),
             aircraft_peripheral_id=aircraft_peripheral_id,
             operation_name=operation_name,
             operation_parameters=deepcopy(operation_parameters),
-            requested_at=datetime.now(timezone.utc),
+            requested_at=requested_at or datetime.now(timezone.utc),
         )
 
         with self._state_lock:
@@ -2315,6 +2318,23 @@ class PeripheralManager:
                 raise RuntimeError(
                     "Peripheral Manager is not running."
                 )
+
+            existing = self._operations.get(request.operation_id)
+
+            if existing is not None:
+                if (
+                    existing.request.aircraft_peripheral_id
+                    != request.aircraft_peripheral_id
+                    or existing.request.operation_name
+                    != request.operation_name
+                    or existing.request.operation_parameters
+                    != request.operation_parameters
+                ):
+                    raise ValueError(
+                        "Conflicting peripheral operation ID."
+                    )
+
+                return request.operation_id
 
             self._operations[request.operation_id] = (
                 PeripheralOperationRecord(request=request)

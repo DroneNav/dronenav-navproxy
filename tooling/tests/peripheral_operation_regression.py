@@ -190,6 +190,104 @@ class PeripheralOperationRegressionTests(unittest.TestCase):
         )
 
 
+    def test_duplicate_operation_id(self):
+        self.start_connected_manager()
+
+        operation_id = "test-operation-id"
+        requested_at = datetime.now(timezone.utc)
+
+        for _ in range(2):
+            returned_id = self.manager.submit_operation(
+                aircraft_peripheral_id="test-peripheral",
+                operation_name="activate",
+                operation_parameters={},
+                operation_id=operation_id,
+                requested_at=requested_at,
+            )
+
+            self.assertEqual(returned_id, operation_id)
+
+        record = self.wait_for_operation_processing(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.TRANSMITTED,
+        )
+
+        self.assertEqual(
+            record.request.requested_at,
+            requested_at,
+        )
+
+        self.assertEqual(record.attempt_count, 1)
+        self.mock_transmit_command.assert_called_once()
+
+        self.acknowledge_relay_operation()
+
+        returned_id = self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+            operation_id=operation_id,
+            requested_at=requested_at,
+        )
+
+        self.assertEqual(returned_id, operation_id)
+
+        record = self.manager.get_operation_status(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.COMPLETED,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
+    def test_conflicting_operation_id(self):
+        self.start_connected_manager()
+
+        operation_id = "test-operation-id"
+
+        self.manager.submit_operation(
+            aircraft_peripheral_id="test-peripheral",
+            operation_name="activate",
+            operation_parameters={},
+            operation_id=operation_id,
+        )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "Conflicting peripheral operation ID",
+        ):
+            self.manager.submit_operation(
+                aircraft_peripheral_id="test-peripheral",
+                operation_name="deactivate",
+                operation_parameters={},
+                operation_id=operation_id,
+            )
+
+        record = self.wait_for_operation_processing(
+            operation_id
+        )
+
+        self.assertEqual(
+            record.request.operation_name,
+            "activate",
+        )
+
+        self.assertEqual(
+            record.status,
+            OperationStatus.TRANSMITTED,
+        )
+
+        self.mock_transmit_command.assert_called_once()
+
+
     def test_activate_operation(self):
         self.start_connected_manager()
 
