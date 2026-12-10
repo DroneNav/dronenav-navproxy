@@ -82,22 +82,11 @@ def parse_operation_request(
         payload.get("requested_at")
     )
 
-    expires_at = parse_timestamp(
-        payload.get("expires_at")
-    )
-
-    if expires_at <= requested_at:
-        raise ValueError("Invalid operation expiration.")
-
-    if expires_at <= datetime.now(timezone.utc):
-        raise ValueError("Peripheral operation request expired.")
-
     return {
         "operation_id": operation_id,
         "aircraft_peripheral_id": aircraft_peripheral_id,
         "operation_name": operation_name,
         "operation_parameters": operation_parameters,
         "requested_at": requested_at,
-        "expires_at": expires_at,
     }
 

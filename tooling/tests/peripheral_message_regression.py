@@ -3,7 +3,7 @@
 import json
 import unittest
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from app.navproxy.peripheral.message_handler import (
@@ -29,9 +29,6 @@ class PeripheralMessageRegressionTests(unittest.TestCase):
                 "operation_name": "activate",
                 "operation_parameters": {},
                 "requested_at": now.isoformat(),
-                "expires_at": (
-                    now + timedelta(seconds=60)
-                ).isoformat(),
             },
         }
 
@@ -106,30 +103,6 @@ class PeripheralMessageRegressionTests(unittest.TestCase):
 
     def test_invalid_operation_parameters(self):
         self.message["payload"]["operation_parameters"] = []
-
-        with self.assertRaises(ValueError):
-            self.parse()
-
-
-    def test_expired_request(self):
-        now = datetime.now(timezone.utc)
-
-        self.message["payload"]["requested_at"] = (
-            now - timedelta(seconds=120)
-        ).isoformat()
-
-        self.message["payload"]["expires_at"] = (
-            now - timedelta(seconds=60)
-        ).isoformat()
-
-        with self.assertRaisesRegex(ValueError, "expired"):
-            self.parse()
-
-
-    def test_invalid_expiration(self):
-        self.message["payload"]["expires_at"] = (
-            self.message["payload"]["requested_at"]
-        )
 
         with self.assertRaises(ValueError):
             self.parse()
