@@ -69,6 +69,66 @@ class PeripheralControlWorkerRegressionTests(
         consumer.close.assert_called_once()
 
 
+    @patch(
+        "app.navproxy.peripheral.control_worker."
+        "build_operation_result"
+    )
+    def test_publish_completed_operation(
+        self,
+        build_result,
+    ):
+        manager = Mock()
+        consumer = Mock()
+
+        worker = PeripheralControlWorker(
+            "test-execution",
+            manager,
+        )
+
+        operation_id = "test-operation"
+
+        worker._pending_operations.add(operation_id)
+
+        record = SimpleNamespace(
+            finished_at=None,
+            status="transmitted",
+        )
+
+        manager.get_operation_status.return_value = record
+
+        worker._publish_completed_operations(consumer)
+
+        consumer.publish_result.assert_not_called()
+
+        self.assertIn(
+            operation_id,
+            worker._pending_operations,
+        )
+
+        record.finished_at = "finished"
+        record.status = "completed"
+
+        message = {"message_type": "peripheral.operation.result"}
+
+        build_result.return_value = message
+
+        worker._publish_completed_operations(consumer)
+
+        build_result.assert_called_once_with(
+            "test-execution",
+            record,
+        )
+
+        consumer.publish_result.assert_called_once_with(
+            message
+        )
+
+        self.assertNotIn(
+            operation_id,
+            worker._pending_operations,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

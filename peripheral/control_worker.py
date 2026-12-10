@@ -7,7 +7,10 @@ import logging
 from threading import Event, Thread
 
 from .control_consumer import PeripheralControlConsumer
-from .message_handler import dispatch_operation_request
+from .message_handler import (
+    dispatch_operation_request,
+    build_operation_result,
+)
 from .manager import PeripheralManager
 from .peripheral_constants import ManagerState
 
@@ -25,6 +28,7 @@ class PeripheralControlWorker:
     ) -> None:
         self._flight_execution_id = flight_execution_id
         self._manager = manager
+        self._pending_operations: set[str] = set()
 
         self._stop_event = Event()
         self._worker_thread: Thread | None = None
@@ -52,6 +56,37 @@ class PeripheralControlWorker:
 
         if self._worker_thread is not None:
             self._worker_thread.join()
+
+
+    def _publish_completed_operations(
+        self,
+        consumer: PeripheralControlConsumer,
+    ) -> None:
+        """Publish results for finished peripheral operations."""
+
+        for operation_id in tuple(self._pending_operations):
+            record = self._manager.get_operation_status(
+                operation_id
+            )
+
+            if record is None or record.finished_at is None:
+                continue
+
+            message = build_operation_result(
+                self._flight_execution_id,
+                record,
+            )
+
+            consumer.publish_result(message)
+
+            self._pending_operations.remove(operation_id)
+
+            LOGGER.info(
+                "Peripheral operation result published: "
+                "operation=%s status=%s",
+                operation_id,
+                record.status,
+            )
 
 
     def _run(self) -> None:
@@ -84,6 +119,8 @@ class PeripheralControlWorker:
             )
 
             while not self._stop_event.is_set():
+                self._publish_completed_operations(consumer)
+
                 method, properties, body = consumer.receive()
 
                 if method is None:
@@ -105,6 +142,8 @@ class PeripheralControlWorker:
 
                     consumer.reject(method.delivery_tag)
                     continue
+
+                self._pending_operations.add(operation_id)
 
                 consumer.acknowledge(method.delivery_tag)
 
