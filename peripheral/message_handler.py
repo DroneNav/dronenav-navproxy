@@ -6,7 +6,7 @@ import json
 
 from datetime import datetime, timezone
 from uuid import UUID
-
+from .models import PeripheralOperationRecord
 
 def parse_uuid(value: str) -> str:
     """Validate and normalize a message UUID."""
@@ -104,4 +104,47 @@ def dispatch_operation_request(
     )
 
     return manager.submit_operation(**request)
+
+
+def build_operation_result(
+    flight_execution_id: str,
+    record: PeripheralOperationRecord,
+) -> dict:
+    """Build a peripheral operation result message."""
+
+    def format_timestamp(value):
+        return value.isoformat() if value is not None else None
+
+    request = record.request
+
+    return {
+        "message_type": "peripheral.operation.result",
+        "flight_execution_id": flight_execution_id,
+        "payload": {
+            "operation_id": request.operation_id,
+            "aircraft_peripheral_id": (
+                request.aircraft_peripheral_id
+            ),
+            "operation_name": request.operation_name,
+            "status": record.status.value,
+            "requested_at": format_timestamp(
+                request.requested_at
+            ),
+            "transmitted_at": format_timestamp(
+                record.transmitted_at
+            ),
+            "acknowledged_at": format_timestamp(
+                record.acknowledged_at
+            ),
+            "completed_at": format_timestamp(
+                record.completed_at
+            ),
+            "finished_at": format_timestamp(
+                record.finished_at
+            ),
+            "attempt_count": record.attempt_count,
+            "diagnostic_message": record.diagnostic_message,
+        },
+    }
+
 

@@ -16,6 +16,19 @@ from app.navproxy.peripheral.message_handler import (
     parse_operation_request,
 )
 
+from app.navproxy.peripheral.message_handler import (
+    build_operation_result,
+)
+
+from app.navproxy.peripheral.models import (
+    PeripheralOperationRequest,
+    PeripheralOperationRecord,
+)
+
+from app.navproxy.peripheral.peripheral_constants import (
+    OperationStatus,
+)
+
 
 class PeripheralMessageRegressionTests(unittest.TestCase):
 
@@ -182,5 +195,59 @@ class PeripheralMessageRegressionTests(unittest.TestCase):
 
         manager.submit_operation.assert_called_once_with(
             **self.parse()
+        )
+
+
+    def test_build_operation_result(self):
+        request = PeripheralOperationRequest(
+            **self.parse()
+        )
+
+        now = datetime.now(timezone.utc)
+
+        record = PeripheralOperationRecord(
+            request=request,
+            status=OperationStatus.COMPLETED,
+            transmitted_at=now,
+            acknowledged_at=now,
+            completed_at=now,
+            finished_at=now,
+            attempt_count=1,
+        )
+
+        result = build_operation_result(
+            self.flight_execution_id,
+            record,
+        )
+
+        self.assertEqual(
+            result["message_type"],
+            "peripheral.operation.result",
+        )
+
+        self.assertEqual(
+            result["flight_execution_id"],
+            self.flight_execution_id,
+        )
+
+        self.assertEqual(
+            result["payload"],
+            {
+                "operation_id": self.operation_id,
+                "aircraft_peripheral_id": (
+                    request.aircraft_peripheral_id
+                ),
+                "operation_name": "activate",
+                "status": "completed",
+                "requested_at": (
+                    request.requested_at.isoformat()
+                ),
+                "transmitted_at": now.isoformat(),
+                "acknowledged_at": now.isoformat(),
+                "completed_at": now.isoformat(),
+                "finished_at": now.isoformat(),
+                "attempt_count": 1,
+                "diagnostic_message": None,
+            },
         )
 

@@ -6,11 +6,14 @@ import ssl
 
 import pika
 
+import json
+
 from app.navproxy.telemetry.telemetry_publisher import (
     RABBITMQ_HOST,
     RABBITMQ_PORT,
     RABBITMQ_VHOST,
     get_rabbitmq_credentials,
+    TELEMETRY_EXCHANGE,
 )
 
 from app.navproxy.control_consumer import CONTROL_EXCHANGE
@@ -24,6 +27,10 @@ class PeripheralControlConsumer:
 
         self.routing_key = (
             f"peripheral.{self.flight_execution_id}"
+        )
+
+        self.result_routing_key = (
+            f"peripheral.result.{self.flight_execution_id}"
         )
 
         self.queue_name = (
@@ -110,6 +117,23 @@ class PeripheralControlConsumer:
         self._channel.basic_reject(
             delivery_tag=delivery_tag,
             requeue=requeue,
+        )
+
+
+    def publish_result(
+        self,
+        message: dict,
+    ) -> None:
+        """Publish a peripheral operation result."""
+
+        self._channel.basic_publish(
+            exchange=TELEMETRY_EXCHANGE,
+            routing_key=self.result_routing_key,
+            body=json.dumps(message).encode("utf-8"),
+            properties=pika.BasicProperties(
+                content_type="application/json",
+                delivery_mode=2,
+            ),
         )
 
 
