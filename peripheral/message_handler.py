@@ -90,3 +90,18 @@ def parse_operation_request(
         "requested_at": requested_at,
     }
 
+
+def dispatch_operation_request(
+    body: bytes,
+    flight_execution_id: str,
+    manager,
+) -> str:
+    """Validate and submit a peripheral operation request."""
+
+    request = parse_operation_request(
+        body,
+        flight_execution_id,
+    )
+
+    return manager.submit_operation(**request)
+

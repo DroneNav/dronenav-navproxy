@@ -6,6 +6,12 @@ import unittest
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from unittest.mock import Mock
+
+from app.navproxy.peripheral.message_handler import (
+    dispatch_operation_request,
+)
+
 from app.navproxy.peripheral.message_handler import (
     parse_operation_request,
 )
@@ -160,4 +166,21 @@ class PeripheralMessageRegressionTests(unittest.TestCase):
                             self.parse()
             finally:
                 payload[field] = original
+
+
+    def test_dispatch_operation_request(self):
+        manager = Mock()
+        manager.submit_operation.return_value = self.operation_id
+
+        result = dispatch_operation_request(
+            json.dumps(self.message).encode("utf-8"),
+            self.flight_execution_id,
+            manager,
+        )
+
+        self.assertEqual(result, self.operation_id)
+
+        manager.submit_operation.assert_called_once_with(
+            **self.parse()
+        )
 
