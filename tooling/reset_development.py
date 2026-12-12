@@ -7,6 +7,7 @@ This utility must never be executed in production.
 import os
 import signal
 import time
+import fcntl
 
 
 def find_navproxy_processes():
@@ -208,6 +209,33 @@ def reset_rse_state():
   print(f"Route occupancy records removed: {occupancy}")
 
 
+def reset_sitl_sequence():
+  state_path = os.path.join(
+    os.path.dirname(
+      os.path.dirname(
+        os.path.dirname(
+          os.path.dirname(os.path.abspath(__file__))
+        )
+      )
+    ),
+    "tmp",
+    "dronenav_sitl_sequence",
+  )
+
+  with open(state_path, "a+", encoding="utf-8") as state_file:
+    fcntl.flock(state_file, fcntl.LOCK_EX)
+
+    try:
+      state_file.seek(0)
+      state_file.truncate()
+      state_file.write("0")
+      state_file.flush()
+    finally:
+      fcntl.flock(state_file, fcntl.LOCK_UN)
+
+  print("SITL sequence reset to 0")
+
+
 def main():
   if os.environ.get("FLASK_ENV") != "development":
     raise SystemExit(
@@ -221,6 +249,7 @@ def main():
 
   print("Resetting RSE state...")
   reset_rse_state()
+  reset_sitl_sequence()
 
   print("Development reset completed successfully.")
 
