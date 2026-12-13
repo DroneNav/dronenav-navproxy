@@ -144,7 +144,16 @@ class PeripheralManagerRegressionTests(unittest.TestCase):
                 "Simulated unexpected shutdown failure."
             ),
         ) as mock_shutdown:
-            self.manager.stop()
+            with self.assertLogs(
+                "app.navproxy.peripheral.manager",
+                level="ERROR",
+            ) as captured:
+                self.manager.stop()
+
+        self.assertIn(
+            "Peripheral Manager cleanup failed",
+            captured.output[0],
+        )
 
         status = self.manager.get_status()
 
@@ -179,13 +188,29 @@ class PeripheralManagerRegressionTests(unittest.TestCase):
                 "Simulated secondary shutdown failure."
             ),
         ) as mock_shutdown:
-            self.manager.start()
+            with self.assertLogs(
+                "app.navproxy.peripheral.manager",
+                level="ERROR",
+            ) as captured:
+                self.manager.start()
 
-            self.wait_for_manager_state(
-                ManagerState.FAILED
-            )
+                self.wait_for_manager_state(
+                    ManagerState.FAILED
+                )
 
-            self.manager.stop()
+                self.manager.stop()
+
+        self.assertEqual(len(captured.records), 2)
+
+        self.assertIn(
+            "Peripheral Manager worker failed",
+            captured.output[0],
+        )
+
+        self.assertIn(
+            "Peripheral Manager cleanup failed",
+            captured.output[1],
+        )
 
         status = self.manager.get_status()
 
@@ -555,15 +580,29 @@ class PeripheralManagerRegressionTests(unittest.TestCase):
             {},
         )
 
+
     def test_configuration_retrieval_failure(self):
         self.mock_get_peripherals.side_effect = RuntimeError(
             "Simulated configuration retrieval failure"
         )
 
-        self.manager.start()
+        with self.assertLogs(
+            "app.navproxy.peripheral.manager",
+            level="ERROR",
+        ) as captured:
+            self.manager.start()
 
-        status = self.wait_for_manager_state(
-            ManagerState.FAILED
+            status = self.wait_for_manager_state(
+                ManagerState.FAILED
+            )
+
+            self.manager.stop()
+
+        self.assertEqual(len(captured.records), 1)
+
+        self.assertIn(
+            "Peripheral Manager worker failed",
+            captured.output[0],
         )
 
         self.assertEqual(
@@ -575,6 +614,7 @@ class PeripheralManagerRegressionTests(unittest.TestCase):
             self.manager.get_peripherals(),
             {},
         )
+
 
     def test_active_peripheral_configuration(self):
         self.mock_get_peripherals.return_value = [
