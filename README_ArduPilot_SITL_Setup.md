@@ -400,6 +400,20 @@ Restart Passenger to return to normal concurrent execution.
 
 **Pending:** Forced intersection contention, operational HOLD validation, manual release, and subsequent FOLLOW behavior.
 
+## Development Environment Reset
+
+When conducting successive ArduPilot SITL tests, interrupted or incomplete Flight Executions may leave residual state that interferes with subsequent tests. NAVProxy provides a development reset utility to restore a clean testing environment. The utility cancels pending scheduled Flight Executions, terminates remaining NAVProxy flight processes, clears managed intersection and Route occupancy state, and resets the SITL endpoint allocation sequence to zero. Historical Flight Execution records, reusable Flight Executions, and permanent network configuration are preserved.
+
+Before executing the utility, stop all SITL aircraft and ensure that no new Flight Plans are being submitted. Existing SSH tunnels may remain active. From the DroneNav API project root, execute:
+
+```bash
+python -m app.navproxy.tooling.reset_development
+```
+
+The utility requires `FLASK_ENV` to be set to `development`. It does not modify the scheduler configuration or terminate the background collectors.
+
+**WARNING:** This utility is intended exclusively for development and SITL testing. It must never be executed in a production environment.
+
 ---
 
 # Purpose
