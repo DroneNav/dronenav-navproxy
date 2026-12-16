@@ -1536,13 +1536,12 @@ def build_mission_items(
 
             mission_items.append({
                 "sequence": len(mission_items),
-                "command": "MAV_CMD_NAV_LOITER_TIME",
+                "command": "MAV_CMD_NAV_LOITER_UNLIM",
                 "operational_phase": "drop_address",
                 "parameters": {
                     "latitude": drop_address_coordinate[1],
                     "longitude": drop_address_coordinate[0],
                     "altitude_meters": drop_address_altitude_meters,
-                    "time_seconds": DROP_ADDRESS_DELIVERY_HOVER_SECONDS,
                 },
             })
 
@@ -2155,6 +2154,7 @@ def interpret_flight_execution(
                 f"{error}"
             ) from error
 
+    mission_stages = []
     drop_address_excursion = None
 
     if destination_type == "drop_address":
@@ -2169,7 +2169,15 @@ def interpret_flight_execution(
             "diameter_ft": TRANSITION_DIAMETER_FT,
         }
 
+        delivery_hold_item = next(
+            item for item in mission_items
+            if item.get("operational_phase") == "drop_address"
+            and item["command"] == "MAV_CMD_NAV_LOITER_UNLIM"
+        )
+
         drop_address_excursion = {
+            "delivery_hold_sequence": delivery_hold_item["sequence"],
+            "delivery_hold_parameters": delivery_hold_item["parameters"],
             "exit_sequence": network_waypoints[
                 outbound_waypoint_count - 1
             ],
@@ -2179,6 +2187,17 @@ def interpret_flight_execution(
             "return_segment_index": outbound_segment_count,
             "terminal_transition": terminal_transition,
         }
+
+        mission_stages.append({
+            "name": "package_delivery",
+            "mission_sequence": delivery_hold_item["sequence"],
+            "parameters": {
+                "hold_position": delivery_hold_item["parameters"],
+                "resume_sequence": network_waypoints[
+                    outbound_waypoint_count
+                ],
+            },
+        })
 
     failsafe_jump_map = build_failsafe_jump_map(
         mission_items=mission_items,
@@ -2207,6 +2226,7 @@ def interpret_flight_execution(
             "mission_items": mission_items,
             "geofence_commands": geofence_commands,
             "drop_address_excursion": drop_address_excursion,
+            "mission_stages": mission_stages,
         },
     }
 

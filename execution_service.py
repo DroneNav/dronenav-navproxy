@@ -98,6 +98,7 @@ from app.navproxy.fc_adapters.ardupilot_failsafe_recovery import (
 )
 from app.navproxy.fc_adapters.ardupilot import (
     normalize_ardupilot_mission_sequence,
+    resume_mission,
     expected_frame_class,
     verify_obstacle_avoidance_configuration,
 )
@@ -167,6 +168,8 @@ from app.navproxy.rse.droneport_landing_assignment import (
 from app.services.route_service import (
     evaluate_route_segment_boundary_crossing as evaluate_route_segment_boundary_crossing_service,
 )
+
+from .mission_stage.controller import MissionStageController
 
 
 LOGGER = logging.getLogger(__name__)
@@ -576,6 +579,30 @@ def _execute_flight_execution(
     )
 
     preflight_result = execute_preflight(context)
+
+    mission_stage_controller = MissionStageController(
+        peripheral_manager,
+    )
+
+    if preflight_result.status == constants.PreflightStatus.PASSED:
+        try:
+            mission_stage_controller.prepare(
+                compiler_ir["mission"].get("mission_stages", []),
+                flight_execution["aircraft_id"],
+            )
+        except (RuntimeError, ValueError) as exc:
+            preflight_result = PreflightResult(
+                flight_execution_uuid=context.flight_execution_id,
+                status=constants.PreflightStatus.FAILED,
+                assertion_results=(
+                    *preflight_result.assertion_results,
+                    AssertionResult(
+                        command="MISSION_STAGE_PREPARATION",
+                        passed=False,
+                        message=str(exc),
+                    ),
+                ),
+            )
 
     preflight_result = PreflightResult(
         flight_execution_uuid=(
@@ -1325,6 +1352,30 @@ def _execute_flight_execution(
                             context.active_route_segment_index,
                             len(context.compiler_ir["mission"]["route_conformance_segments"]),
                         )
+
+            if NAVPROXY_FC_MODE == "mavlink":
+                if (
+                    failsafe_decision.action == "continue"
+                    and context.active_failsafe_action is None
+                    and context.active_operational_element
+                    != "failsafe_recovery"
+                ):
+                    mission_stage_controller.process(
+                        telemetry,
+                        normalize_ardupilot_mission_sequence(
+                            telemetry.mission_sequence
+                        ) if telemetry.mission_sequence is not None
+                        else None,
+                        lambda sequence: resume_mission(
+                            mavlink_telemetry_source.connection,
+                            sequence,
+                        ),
+                        context,
+                    )
+                else:
+                    mission_stage_controller.interrupt(
+                        "Flight safety intervention."
+                    )
 
             telemetry_publisher.publish(
                 flight_execution_id=context.flight_execution_id,

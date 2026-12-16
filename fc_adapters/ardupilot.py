@@ -247,6 +247,14 @@ def normalize_ardupilot_mission_sequence(
     return sequence - 1
 
 
+def denormalize_ardupilot_mission_sequence(
+    sequence: int,
+) -> int:
+    """Convert DroneNav mission indexing to an ArduPilot mission sequence."""
+
+    return sequence + 1
+
+
 def verify_obstacle_avoidance_configuration(
     connection: mavutil.mavfile,
 ) -> None:
@@ -281,3 +289,24 @@ def verify_obstacle_avoidance_configuration(
             f"actual={avoidance_margin}"
         )
 
+
+
+def resume_mission(
+    connection: mavutil.mavfile,
+    sequence: int,
+) -> None:
+    """Resume the mission at the specified DroneNav mission sequence."""
+
+    connection.mav.command_long_send(
+        connection.target_system,
+        connection.target_component,
+        mavutil.mavlink.MAV_CMD_DO_SET_MISSION_CURRENT,
+        0,
+        denormalize_ardupilot_mission_sequence(sequence),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
