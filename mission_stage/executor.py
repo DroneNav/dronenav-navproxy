@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import logging
+
 from enum import Enum
 from typing import Any
 
+
+logger = logging.getLogger(__name__)
 
 class StageStatus(str, Enum):
     PENDING = "pending"
@@ -42,6 +46,7 @@ class MissionStageExecutor:
 
         return self.sequence[self.operation_index]
 
+
     def start(self) -> None:
         if self.status != StageStatus.PENDING:
             raise RuntimeError(
@@ -50,11 +55,22 @@ class MissionStageExecutor:
 
         self.status = StageStatus.RUNNING
 
+        logger.info(
+            "Mission Stage started: stage=%s operations=%d",
+            self.name,
+            len(self.sequence),
+        )
+
     def interrupt(self, reason: str) -> None:
         if self.status == StageStatus.RUNNING:
             self.status = StageStatus.INTERRUPTED
             self.diagnostic_message = reason
 
+            logger.warning(
+                "Mission Stage interrupted: stage=%s reason=%s",
+                self.name,
+                reason,
+            )
 
     def operation_started(self) -> None:
         if self.status != StageStatus.RUNNING:
@@ -69,6 +85,14 @@ class MissionStageExecutor:
 
         self.operation_status = OperationStatus.RUNNING
 
+        logger.info(
+            "Mission Stage Operation started: "
+            "stage=%s index=%d operation=%s",
+            self.name,
+            self.operation_index,
+            self.current_operation,
+        )
+
     def operation_completed(self) -> None:
         if self.status != StageStatus.RUNNING:
             raise RuntimeError(
@@ -81,10 +105,24 @@ class MissionStageExecutor:
             )
 
         self.operation_status = OperationStatus.COMPLETED
+
+        logger.info(
+            "Mission Stage Operation completed: "
+            "stage=%s index=%d operation=%s",
+            self.name,
+            self.operation_index,
+            self.current_operation,
+        )
+
         self.operation_index += 1
 
         if self.operation_index >= len(self.sequence):
             self.status = StageStatus.COMPLETED
+
+            logger.info(
+                "Mission Stage completed: stage=%s",
+                self.name,
+            )
         else:
             self.operation_status = OperationStatus.PENDING
 
@@ -97,5 +135,14 @@ class MissionStageExecutor:
         self.operation_status = OperationStatus.FAILED
         self.status = StageStatus.FAILED
         self.diagnostic_message = reason
+
+        logger.warning(
+            "Mission Stage failed: "
+            "stage=%s index=%d operation=%s reason=%s",
+            self.name,
+            self.operation_index,
+            self.current_operation,
+            reason,
+        )
 
 

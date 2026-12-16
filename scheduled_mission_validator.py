@@ -132,6 +132,7 @@ def expected_frame_id(
         "MAV_CMD_NAV_TAKEOFF",
         "MAV_CMD_NAV_WAYPOINT",
         "MAV_CMD_NAV_LOITER_TIME",
+        "MAV_CMD_NAV_LOITER_UNLIM",
         "MAV_CMD_NAV_LAND",
     }:
         return int(
@@ -208,6 +209,7 @@ def validate_scheduled_mission(
         if expected_item["command"] in {
             "MAV_CMD_NAV_TAKEOFF",
             "MAV_CMD_NAV_WAYPOINT",
+            "MAV_CMD_NAV_LOITER_UNLIM",
             "MAV_CMD_NAV_LAND",
         }:
             validate_position_command(
