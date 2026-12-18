@@ -72,6 +72,10 @@ from app.navproxy.mavlink_telemetry import (
     request_flight_mode,
     request_guided_position,
 )
+from app.navproxy.crash_detection import (
+    AircraftCrashDetected,
+    CrashDetector,
+)
 from .tooling.fer_compiler import (
     FlightExecutionCompileError,
     load_flight_execution,
@@ -984,8 +988,16 @@ def _execute_flight_execution(
                 context.compiler_ir
             )
 
+        crash_detector = CrashDetector()
+
         for telemetry in telemetry_iterable:
             last_telemetry = telemetry
+
+            if (
+                context.active_operational_element != "route"
+                or not telemetry.heartbeat_active
+            ):
+                crash_detector.reset()
 
             if (
                 intersection_grant_delivery_tag is not None
@@ -1131,6 +1143,8 @@ def _execute_flight_execution(
                 and not intersection_auto_resume_requested
                 and mavlink_telemetry_source.consume_reconnect_flag()
             ):
+                crash_detector.reset()
+
                 route_segment_index = get_route_segment_index_for_mission_sequence(
                     context.compiler_ir,
                     telemetry.mission_sequence,
@@ -2349,6 +2363,26 @@ def _execute_flight_execution(
                     actual_agl_ft,
                 )
 
+                if (
+                    telemetry.absolute_altitude_ft is not None
+                    and telemetry.heartbeat_active
+                ):
+                    if crash_detector.observe(
+                        observed_at=telemetry.observed_at,
+                        altitude_agl_ft=actual_agl_ft,
+                        ground_speed_ft_s=telemetry.ground_speed_ft_s,
+                        minimum_agl_ft=context.compiler_ir["mission"][
+                            "minimum_agl_ft"
+                        ],
+                    ):
+                        raise AircraftCrashDetected(
+                            "Aircraft ground impact detected: "
+                            f"altitude_agl_ft={actual_agl_ft:.2f} "
+                            f"ground_speed_ft_s={telemetry.ground_speed_ft_s:.2f}"
+                        )
+                else:
+                    crash_detector.reset()
+
                 calibration_altitude_conforming = bool(
                     vertical_conformance
                 )
@@ -2766,7 +2800,8 @@ def _execute_flight_execution(
                 max_lane_offset_sequence,
             )
 
-    except HeartbeatRecoveryExpired:
+    except (HeartbeatRecoveryExpired, AircraftCrashDetected) as exc:
+        crash_detected = isinstance(exc, AircraftCrashDetected)
         details: dict[str, Any] = {}
 
         if last_telemetry is not None:
@@ -2788,20 +2823,29 @@ def _execute_flight_execution(
         append_flight_log(
             context=context,
             lifecycle_phase="in_flight",
-            event_type="communications_lost",
+            event_type=(
+                "aircraft_crash"
+                if crash_detected
+                else "communications_lost"
+            ),
             event_status="failed",
             message=(
-                "Flight-controller heartbeat was lost "
-                "and did not recover."
+                str(exc)
+                if crash_detected
+                else (
+                    "Flight-controller heartbeat was lost "
+                    "and did not recover."
+                )
             ),
             details=details or None,
         )
 
         LOGGER.warning(
-            "NAVProxy monitoring terminated after heartbeat loss: "
-            "execution=%s flight=%s",
+            "NAVProxy monitoring terminated: "
+            "execution=%s flight=%s reason=%s",
             context.flight_execution_id,
             context.flight_id,
+            str(exc) if crash_detected else "Heartbeat loss",
         )
 
         final_coordinates = actual_path_sampler.finish()
