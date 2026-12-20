@@ -1,4 +1,14 @@
-"""Coordinate one NAVProxy-controlled flight execution."""
+"""Obsolete NAVProxy Flight Execution implementation.
+
+This module has been superseded by execution_dispatcher.py,
+which implements the declarative preflight and observation
+dispatcher architecture.
+
+Retained temporarily as a behavioral reference and rollback
+option during integrated testing of the replacement.
+
+Do not add new functionality to this module.
+"""
 
 from __future__ import annotations
 

@@ -6,7 +6,7 @@ import argparse
 import logging
 import signal
 
-from .execution_service import run_navproxy_process
+from .execution_dispatcher import run_navproxy_process
 from .reusable_execution_service import run_reusable_navproxy_process
 from .settings import DEFAULT_FLIGHT_SECONDS, DEFAULT_PREFLIGHT_SECONDS
 from .peripheral.lifecycle import (
@@ -100,7 +100,7 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
-    logging.getLogger("app.navproxy.execution_service").setLevel(logging.DEBUG)
+    logging.getLogger("app.navproxy.execution_dispatcher").setLevel(logging.DEBUG)
     logging.getLogger("pika").setLevel(logging.WARNING)
 
     arguments = _parse_arguments()
