@@ -5,7 +5,7 @@ import math
 import select
 import socket
 
-from typing import Iterator
+from typing import Callable, Iterator
 
 from pymavlink import mavutil
 
@@ -125,10 +125,12 @@ class MavlinkTelemetrySource:
         self,
         connection: mavutil.mavfile,
         connection_string: str,
+        connection_status_callback: Callable[[str, str], None] | None = None,
     ) -> None:
         self.connection = connection
         self.connection_string = connection_string
         self.just_reconnected = False
+        self.connection_status_callback = connection_status_callback
 
         request_message_interval(
             connection,
@@ -159,6 +161,17 @@ class MavlinkTelemetrySource:
             message_id=mavutil.mavlink.MAVLINK_MSG_ID_GPS_RAW_INT,
             frequency_hz=1.0,
         )
+
+
+    def notify_connection_status(
+        self,
+        status: str,
+        message: str,
+    ) -> None:
+        """Notify the caller of a significant connection event."""
+
+        if self.connection_status_callback is not None:
+            self.connection_status_callback(status, message)
 
 
     def reconnect(self) -> bool:
@@ -300,6 +313,12 @@ class MavlinkTelemetrySource:
                     pitch_degrees = None
                     yaw_degrees = None
                     last_attitude_at = None
+
+                    self.notify_connection_status(
+                        "completed",
+                        "MAVLink connection successfully reestablished.",
+                    )
+
                     continue
 
                 recovery_age = (
@@ -308,6 +327,11 @@ class MavlinkTelemetrySource:
                 )
 
                 if recovery_age >= HEARTBEAT_RECOVERY_WINDOW_SECONDS:
+                    self.notify_connection_status(
+                        "failed",
+                        "Flight-controller heartbeat recovery window expired.",
+                    )
+
                     raise HeartbeatRecoveryExpired(
                         "Flight-controller heartbeat recovery window expired."
                     )
@@ -317,6 +341,12 @@ class MavlinkTelemetrySource:
 
             if self.connection_closed():
                 heartbeat_lost_at = time.monotonic()
+
+                self.notify_connection_status(
+                    "waiting",
+                    "MAVLink connection closed. Attempting reconnection.",
+                )
+
                 continue
 
             try:
@@ -332,11 +362,17 @@ class MavlinkTelemetrySource:
                     blocking=False,
                 )
 
-            except (ConnectionError, OSError):
+            except (ConnectionError, OSError) as error:
                 message = None
 
                 if heartbeat_lost_at is None:
                     heartbeat_lost_at = time.monotonic()
+
+                    self.notify_connection_status(
+                        "waiting",
+                        f"MAVLink connection read failed: {error}. "
+                        "Attempting reconnection.",
+                    )
 
             heartbeat_age = (
                 time.monotonic()
@@ -348,6 +384,12 @@ class MavlinkTelemetrySource:
                 and heartbeat_lost_at is None
             ):
                 heartbeat_lost_at = time.monotonic()
+
+                self.notify_connection_status(
+                    "waiting",
+                    "Flight-controller heartbeat lost. Attempting reconnection.",
+                )
+
                 continue
 
             if message is None:

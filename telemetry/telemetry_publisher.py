@@ -3,12 +3,16 @@ from __future__ import annotations
 import json
 import os
 import ssl
+from datetime import datetime, timezone
 from typing import Any
 
 import pika
 
+import logging
+
 from app.navproxy.simulator import TelemetryReading
 
+LOGGER = logging.getLogger(__name__)
 
 RABBITMQ_HOST = "rabbitmq.dronenav.org"
 RABBITMQ_PORT = 5671
@@ -17,6 +21,10 @@ RABBITMQ_VHOST = "prototype"
 TELEMETRY_EXCHANGE = "dronenav.telemetry"
 TELEMETRY_ROUTING_KEY = "telemetry.raw"
 TURN_OBSERVATION_ROUTING_KEY = "turn.observation"
+
+RMS_EXCHANGE = "dronenav.rms"
+RMS_ROUTING_KEY = "navproxy.runtime"
+
 
 def get_rabbitmq_credentials() -> tuple[str, str]:
     username = os.environ.get("TELEMETRY_USER")
@@ -79,8 +87,32 @@ def build_turn_observation_message(
     }
 
 
+def build_runtime_message(
+    *,
+    flight_execution_id: str,
+    flight_id: str,
+    navproxy_stage: str,
+    event_type: str,
+    event_status: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build one NAVProxy runtime event message."""
+
+    return {
+        "flight_execution_id": flight_execution_id,
+        "flight_id": flight_id,
+        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "navproxy_stage": navproxy_stage,
+        "event_type": event_type,
+        "event_status": event_status,
+        "message": message,
+        "details": details if details is not None else {},
+    }
+
+
 class TelemetryPublisher:
-    """Publish scheduled-flight telemetry over one RabbitMQ connection."""
+    """Publish telemetry and runtime events over one RabbitMQ connection."""
 
     def __init__(self) -> None:
         username, password = get_rabbitmq_credentials()
@@ -160,10 +192,51 @@ class TelemetryPublisher:
             ),
         )
 
+    def publish_runtime(
+        self,
+        *,
+        flight_execution_id: str,
+        flight_id: str,
+        navproxy_stage: str,
+        event_type: str,
+        event_status: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """Publish one NAVProxy runtime event."""
+
+        try:
+            runtime_message = build_runtime_message(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage=navproxy_stage,
+                event_type=event_type,
+                event_status=event_status,
+                message=message,
+                details=details,
+            )
+
+            self._channel.basic_publish(
+                exchange=RMS_EXCHANGE,
+                routing_key=RMS_ROUTING_KEY,
+                body=json.dumps(runtime_message).encode("utf-8"),
+                properties=pika.BasicProperties(
+                    content_type="application/json",
+                    delivery_mode=1,
+                ),
+            )
+
+        except Exception:
+            LOGGER.exception(
+                "RMS publishing failed: execution=%s event=%s status=%s",
+                flight_execution_id,
+                event_type,
+                event_status,
+            )
+
     def close(self) -> None:
         """Close the RabbitMQ connection."""
 
         if self._connection.is_open:
             self._connection.close()
-
 

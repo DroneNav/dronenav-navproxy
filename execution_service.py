@@ -253,8 +253,11 @@ def run_navproxy_process(
     current_flight_id = flight_id
 
     while True:
+        telemetry_publisher = None
 
         try:
+            telemetry_publisher = TelemetryPublisher()
+
             next_flight_execution = load_next_flight_execution(
                 root_flight_execution_id=root_flight_execution_id,
                 current_flight_execution_id=current_flight_execution_id,
@@ -267,12 +270,36 @@ def run_navproxy_process(
                 is_final_flight_execution=(
                     next_flight_execution is None
                 ),
+                telemetry_publisher=telemetry_publisher,
                 preflight_seconds=preflight_seconds,
                 flight_seconds=flight_seconds,
                 connection_string=connection_string,
                 peripheral_manager=peripheral_manager,
             )
+
+        except Exception as error:
+            if telemetry_publisher is not None:
+                telemetry_publisher.publish_runtime(
+                    flight_execution_id=current_flight_execution_id,
+                    flight_id=current_flight_id,
+                    navproxy_stage="execution",
+                    event_type="flight_execution",
+                    event_status="failed",
+                    message=f"Flight Execution terminated unexpectedly: {error}",
+                    details={
+                        "exception_type": type(error).__name__,
+                    },
+                )
+
+            raise
+
         finally:
+            if telemetry_publisher is not None:
+                try:
+                    telemetry_publisher.close()
+                except Exception:
+                    LOGGER.exception("Failed to close telemetry publisher")
+
             try:
                 released_count = release_route_slot(
                     flight_execution_id=current_flight_execution_id,
@@ -352,12 +379,22 @@ def _execute_flight_execution(
     flight_execution_id: str,
     flight_id: str,
     is_final_flight_execution: bool,
+    telemetry_publisher: TelemetryPublisher,
     preflight_seconds: int = DEFAULT_PREFLIGHT_SECONDS,
     flight_seconds: int = DEFAULT_FLIGHT_SECONDS,
     connection_string: str | None = None,
     peripheral_manager: PeripheralManager | None = None,
 ) -> FlightExecutionResult:
     """Run one NAVProxy-controlled scheduled flight."""
+
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="preflight",
+        event_status="started",
+        message="NAVProxy has started preflight processing.",
+    )
 
     connection_string = connection_string or DEFAULT_CONNECTION
 
@@ -393,6 +430,15 @@ def _execute_flight_execution(
         ),
     )
 
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="flight_execution_preparation",
+        event_status="started",
+        message="Loading Flight Execution and validating aircraft configuration.",
+    )
+
     try:
         flight_execution = load_flight_execution(
             flight_execution_id=flight_execution_id,
@@ -426,7 +472,16 @@ def _execute_flight_execution(
                 str(exc)
             ) from exc
 
-    except FlightExecutionCompileError:
+    except FlightExecutionCompileError as error:
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="flight_execution_preparation",
+            event_status="failed",
+            message=str(error),
+        )
+
         release_flight_execution(
             flight_execution_id,
         )
@@ -442,11 +497,41 @@ def _execute_flight_execution(
             completed=False,
         )
 
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="flight_execution_preparation",
+        event_status="completed",
+        message="Flight Execution loaded and aircraft performance validated.",
+    )
+
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="route_elevation_verification",
+        event_status="started",
+        message="Verifying Route elevations.",
+    )
 
     elevation_assertion_result = (
         assert_route_elevations_resolved(
             flight_execution
         )
+    )
+
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="route_elevation_verification",
+        event_status=(
+            "completed"
+            if elevation_assertion_result.passed
+            else "failed"
+        ),
+        message=elevation_assertion_result.message,
     )
 
     if not elevation_assertion_result.passed:
@@ -489,12 +574,29 @@ def _execute_flight_execution(
             completed=False,
         )
 
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="landing_space_assignment",
+        event_status="started",
+        message="Assigning DronePort landing space.",
+    )
 
     try:
         landing_assignment = assign_droneport_landing_space(
             flight_execution_id=flight_execution_id,
         )
-    except DronePortLandingAssignmentError:
+    except DronePortLandingAssignmentError as error:
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="landing_space_assignment",
+            event_status="failed",
+            message=str(error),
+        )
+
         release_flight_execution(
             flight_execution_id,
         )
@@ -510,6 +612,23 @@ def _execute_flight_execution(
             completed=False,
         )
 
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="landing_space_assignment",
+        event_status="completed",
+        message="DronePort landing space assigned successfully.",
+    )
+
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="route_slot_reservation",
+        event_status="started",
+        message="Reserving Route slot and assigning flight altitude.",
+    )
 
     try:
         assigned_relative_altitude_ft = reserve_route_slot(
@@ -517,7 +636,16 @@ def _execute_flight_execution(
             route_id=flight_execution["route_ids"][0],
             flight_band_id=flight_band_id,
         )
-    except RouteSlotReservationError:
+    except RouteSlotReservationError as error:
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="route_slot_reservation",
+            event_status="failed",
+            message=str(error),
+        )
+
         release_flight_execution(
             flight_execution_id,
         )
@@ -533,6 +661,26 @@ def _execute_flight_execution(
             completed=False,
         )
 
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="route_slot_reservation",
+        event_status="completed",
+        message="Route slot reserved and flight altitude assigned.",
+        details={
+            "assigned_relative_altitude_ft": assigned_relative_altitude_ft,
+        },
+    )
+
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="flight_execution_compilation",
+        event_status="started",
+        message="Compiling Flight Execution.",
+    )
 
     try:
         compiler_ir = compile_flight_execution(
@@ -545,7 +693,16 @@ def _execute_flight_execution(
             planned_deceleration_ft_s2=planned_deceleration_ft_s2,
             landing_assignment=landing_assignment,
         )
-    except FlightExecutionCompileError:
+    except FlightExecutionCompileError as error:
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="flight_execution_compilation",
+            event_status="failed",
+            message=str(error),
+        )
+
         release_flight_execution(
             flight_execution_id,
         )
@@ -560,6 +717,15 @@ def _execute_flight_execution(
         return FlightExecutionResult(
             completed=False,
         )
+
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="flight_execution_compilation",
+        event_status="completed",
+        message="Flight Execution compiled successfully.",
+    )
 
 
     context = FlightProcessContext(
@@ -582,7 +748,10 @@ def _execute_flight_execution(
         len(compiler_ir.get("assertions", [])),
     )
 
-    preflight_result = execute_preflight(context)
+    preflight_result = execute_preflight(
+        context,
+        telemetry_publisher,
+    )
 
     mission_stage_controller = MissionStageController(
         peripheral_manager,
@@ -656,9 +825,47 @@ def _execute_flight_execution(
     geofence_programmed = False
 
     if NAVPROXY_FC_MODE == "mavlink":
-        connection = connect_vehicle(
-            connection_string,
-            10.0,
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="flight_controller_connection",
+            event_status="started",
+            message="Connecting to aircraft flight controller.",
+        )
+
+        try:
+            connection = connect_vehicle(
+                connection_string,
+                10.0,
+            )
+        except Exception as error:
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="flight_controller_connection",
+                event_status="failed",
+                message=str(error),
+            )
+            raise
+
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="flight_controller_connection",
+            event_status="completed",
+            message="Connected to aircraft flight controller.",
+        )
+
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="aircraft_configuration_verification",
+            event_status="started",
+            message="Verifying aircraft configuration.",
         )
 
         try:
@@ -688,11 +895,33 @@ def _execute_flight_execution(
                 ),
             )
 
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="aircraft_configuration_verification",
+            event_status=(
+                "completed"
+                if aircraft_type_assertion.passed
+                else "failed"
+            ),
+            message=aircraft_type_assertion.message,
+        )
+
         fc_assertion_results = [
             aircraft_type_assertion,
         ]
 
         if context.compiler_ir["mission"]["geofence_commands"]:
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="obstacle_avoidance_verification",
+                event_status="started",
+                message="Verifying obstacle avoidance configuration.",
+            )
+
             try:
                 verify_obstacle_avoidance_configuration(
                     connection,
@@ -715,6 +944,19 @@ def _execute_flight_execution(
                         f"{error}"
                     ),
                 )
+
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="obstacle_avoidance_verification",
+                event_status=(
+                    "completed"
+                    if obstacle_avoidance_assertion.passed
+                    else "failed"
+                ),
+                message=obstacle_avoidance_assertion.message,
+            )
 
             fc_assertion_results.append(
                 obstacle_avoidance_assertion,
@@ -758,6 +1000,17 @@ def _execute_flight_execution(
         )
 
         try:
+            programming_activity = "geofence_programming"
+
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="geofence_programming",
+                event_status="started",
+                message="Preparing aircraft geofence.",
+            )
+
             initialize_geofence(connection)
 
             geofence_programmed = program_scheduled_geofence(
@@ -772,9 +1025,55 @@ def _execute_flight_execution(
                 geofence_programmed,
             )
 
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="geofence_programming",
+                event_status=(
+                    "completed" if geofence_programmed else "skipped"
+                ),
+                message=(
+                    "Aircraft geofence programmed successfully."
+                    if geofence_programmed
+                    else "No scheduled geofence programmed."
+                ),
+            )
+
+            programming_activity = "mission_upload"
+
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="mission_upload",
+                event_status="started",
+                message="Uploading mission to aircraft.",
+            )
+
             program_scheduled_mission(
                 connection=connection,
                 compiler_ir=context.compiler_ir,
+            )
+
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="mission_upload",
+                event_status="completed",
+                message="Mission uploaded successfully.",
+            )
+
+            programming_activity = "mission_verification"
+
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="mission_verification",
+                event_status="started",
+                message="Verifying uploaded aircraft mission.",
             )
 
             verified_mission = validate_programmed_scheduled_mission(
@@ -794,12 +1093,50 @@ def _execute_flight_execution(
                 route_ranges=verified_route_ranges,
             )
 
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="mission_verification",
+                event_status="completed",
+                message="Aircraft mission verified successfully.",
+            )
+
+            programming_activity = "failsafe_recovery_map_programming"
+
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="failsafe_recovery_map_programming",
+                event_status="started",
+                message="Programming aircraft failsafe recovery map.",
+            )
+
             program_failsafe_recovery_map(
                 connection=connection,
                 compiler_ir=context.compiler_ir,
             )
 
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="failsafe_recovery_map_programming",
+                event_status="completed",
+                message="Aircraft failsafe recovery map programming completed.",
+            )
+
         except Exception as error:
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type=programming_activity,
+                event_status="failed",
+                message=str(error),
+            )
+
             LOGGER.exception(
                 "Flight controller programming failed: execution=%s",
                 context.flight_execution_id,
@@ -836,18 +1173,90 @@ def _execute_flight_execution(
                 completed=False,
             )
 
-        wait_for_droneport_launch_authorization(
-            flight_execution_id=context.flight_execution_id,
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="launch_authorization",
+            event_status="waiting",
+            message="Waiting for DronePort launch authorization.",
         )
 
-        start_scheduled_flight(
-            connection=connection,
-            commanded_cruise_speed_ft_s=commanded_cruise_speed_ft_s,
+        try:
+            wait_for_droneport_launch_authorization(
+                flight_execution_id=context.flight_execution_id,
+            )
+        except Exception as error:
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="launch_authorization",
+                event_status="failed",
+                message=str(error),
+            )
+            raise
+
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="launch_authorization",
+            event_status="completed",
+            message="DronePort launch authorization received.",
         )
+
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="aircraft_launch",
+            event_status="started",
+            message="Initiating scheduled flight.",
+        )
+
+        try:
+            start_scheduled_flight(
+                connection=connection,
+                commanded_cruise_speed_ft_s=commanded_cruise_speed_ft_s,
+            )
+        except Exception as error:
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="pre_flight",
+                event_type="aircraft_launch",
+                event_status="failed",
+                message=str(error),
+            )
+            raise
+
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="aircraft_launch",
+            event_status="completed",
+            message="Scheduled flight initiation completed.",
+        )
+
+        def report_connection_status(
+            status: str,
+            message: str,
+        ) -> None:
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="in_flight",
+                event_type="heartbeat_recovery",
+                event_status=status,
+                message=message,
+            )
 
         mavlink_telemetry_source = MavlinkTelemetrySource(
             connection,
             connection_string,
+            connection_status_callback=report_connection_status,
         )
 
     control_consumer = ControlConsumer(
@@ -856,7 +1265,16 @@ def _execute_flight_execution(
 
     try:
         _start_flight(context)
-    except BaseException:
+    except BaseException as error:
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="pre_flight",
+            event_type="preflight",
+            event_status="failed",
+            message=f"Flight startup failed: {error}",
+        )
+
         try:
             control_consumer.close()
         except Exception:
@@ -874,9 +1292,27 @@ def _execute_flight_execution(
 
         raise
 
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="pre_flight",
+        event_type="preflight",
+        event_status="completed",
+        message="NAVProxy preflight processing completed.",
+    )
+
     context = replace(
         context,
         lifecycle_phase="in_flight",
+    )
+
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="in_flight",
+        event_type="flight_monitoring",
+        event_status="started",
+        message="NAVProxy has entered in-flight processing.",
     )
 
     actual_path_sampler = ActualPathSampler(
@@ -884,8 +1320,6 @@ def _execute_flight_execution(
     )
 
     actual_path_started = False
-
-    telemetry_publisher = TelemetryPublisher()
 
     energy_health_model = EnergyHealthModel()
 
@@ -939,12 +1373,30 @@ def _execute_flight_execution(
 
 
     if context.flight_execution["flight_calibration"]:
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="in_flight",
+            event_type="calibration_initialization",
+            event_status="started",
+            message="Initializing aircraft deceleration calibration.",
+        )
+
         calibration_segment = get_route_conformance_segment(
             context.compiler_ir,
             1,
         )
 
         if calibration_segment is None:
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="in_flight",
+                event_type="calibration_initialization",
+                event_status="failed",
+                message="Calibration flight requires three Route segments.",
+            )
+
             raise FlightExecutionCompileError(
                 "Calibration flight requires three Route segments."
             )
@@ -955,9 +1407,27 @@ def _execute_flight_execution(
         )
 
         if calibration_error:
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="in_flight",
+                event_type="calibration_initialization",
+                event_status="failed",
+                message=str(calibration_error),
+            )
+
             raise FlightExecutionCompileError(calibration_error)
 
         if not calibration_profiles:
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=flight_execution_id,
+                flight_id=flight_id,
+                navproxy_stage="in_flight",
+                event_type="calibration_initialization",
+                event_status="failed",
+                message="Aircraft calibration profile not found.",
+            )
+
             raise FlightExecutionCompileError(
                 "Aircraft calibration profile not found."
             )
@@ -968,6 +1438,31 @@ def _execute_flight_execution(
             "target_speed_ft_s": commanded_cruise_speed_ft_s * 0.5,
             "profile_id": calibration_profiles[0]["profile_id"],
         }
+
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="in_flight",
+            event_type="calibration_initialization",
+            event_status="completed",
+            message="Aircraft deceleration calibration initialized.",
+            details=calibration_request,
+        )
+
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="in_flight",
+            event_type="calibration",
+            event_status="waiting",
+            message="Waiting for suitable flight conditions to begin calibration.",
+            details={
+                "profile_id": str(calibration_request["profile_id"]),
+                "route_id": str(calibration_request["route_id"]),
+                "route_segment_index": calibration_request["route_segment_index"],
+                "target_speed_ft_s": calibration_request["target_speed_ft_s"],
+            },
+        )
 
         LOGGER.info(
             "FER calibration initialized: "
@@ -1123,6 +1618,24 @@ def _execute_flight_execution(
                     )
 
                     calibration_request = pending_calibration_request
+
+                    telemetry_publisher.publish_runtime(
+                        flight_execution_id=flight_execution_id,
+                        flight_id=flight_id,
+                        navproxy_stage="in_flight",
+                        event_type="calibration",
+                        event_status="waiting",
+                        message=(
+                            "Calibration request accepted. "
+                            "Waiting for suitable flight conditions."
+                        ),
+                        details={
+                            "profile_id": str(calibration_request["profile_id"]),
+                            "route_id": str(calibration_request["route_id"]),
+                            "route_segment_index": calibration_request["route_segment_index"],
+                            "target_speed_ft_s": calibration_request["target_speed_ft_s"],
+                        },
+                    )
 
                     LOGGER.info(
                         "Calibration request received: "
@@ -2530,6 +3043,22 @@ def _execute_flight_execution(
                         calibration_request["target_speed_ft_s"] * 0.3048,
                     )
 
+                telemetry_publisher.publish_runtime(
+                    flight_execution_id=flight_execution_id,
+                    flight_id=flight_id,
+                    navproxy_stage="in_flight",
+                    event_type="calibration_attempt",
+                    event_status="started",
+                    message="Aircraft deceleration calibration attempt started.",
+                    details={
+                        "attempt_number": calibration_attempt_count,
+                        "maximum_attempts": 10,
+                        "route_id": str(calibration_request["route_id"]),
+                        "route_segment_index": calibration_request["route_segment_index"],
+                        "target_speed_ft_s": calibration_request["target_speed_ft_s"],
+                    },
+                )
+
                 LOGGER.info(
                     "Calibration activated: "
                     "route_id=%s segment=%s target_speed_ft_s=%s",
@@ -2559,18 +3088,29 @@ def _execute_flight_execution(
                             [telemetry.longitude, telemetry.latitude],
                         ) <= 100.0
                     )
-                    or (
-                        calibration_active
-                        and get_remaining_calibration_distance_ft(
-                            segment,
-                            [telemetry.longitude, telemetry.latitude],
-                        ) <= 100.0
-                    )
                 )
             ):
                 LOGGER.warning(
                     "Calibration interrupted: "
                     "route segment changed or operational readiness lost."
+                )
+
+                telemetry_publisher.publish_runtime(
+                    flight_execution_id=flight_execution_id,
+                    flight_id=flight_id,
+                    navproxy_stage="in_flight",
+                    event_type="calibration",
+                    event_status="failed",
+                    message=(
+                        "Aircraft deceleration calibration interrupted: "
+                        "route segment changed, operational readiness lost, "
+                        "or insufficient remaining calibration distance."
+                    ),
+                    details={
+                        "attempt_count": calibration_attempt_count,
+                        "route_id": str(calibration_request["route_id"]),
+                        "route_segment_index": calibration_request["route_segment_index"],
+                    },
                 )
 
                 result, error = patch_calibration_profile(
@@ -2707,6 +3247,27 @@ def _execute_flight_execution(
                             cruise_speed_ft_s * 0.3048,
                         )
 
+                    telemetry_publisher.publish_runtime(
+                        flight_execution_id=flight_execution_id,
+                        flight_id=flight_id,
+                        navproxy_stage="in_flight",
+                        event_type="calibration_attempt",
+                        event_status=(
+                            "completed" if calibration_success else "failed"
+                        ),
+                        message=(
+                            "Calibration attempt completed."
+                            if calibration_success
+                            else "Calibration timed out before target speed stabilized."
+                        ),
+                        details={
+                            "attempt_number": calibration_attempt_count,
+                            "maximum_attempts": 10,
+                            "valid_measurements": len(calibration_measurements),
+                            "elapsed_seconds": calibration_elapsed_seconds,
+                        },
+                    )
+
                     converged_deceleration = (
                         get_converged_deceleration(
                             calibration_measurements
@@ -2744,7 +3305,39 @@ def _execute_flight_execution(
                                 "result: %s",
                                 error,
                             )
+
+                            telemetry_publisher.publish_runtime(
+                                flight_execution_id=flight_execution_id,
+                                flight_id=flight_id,
+                                navproxy_stage="in_flight",
+                                event_type="calibration",
+                                event_status="failed",
+                                message=(
+                                    "Calibration converged but the aircraft "
+                                    "calibration profile could not be updated."
+                                ),
+                                details={
+                                    "profile_id": str(calibration_request["profile_id"]),
+                                    "planned_deceleration_ft_s2": converged_deceleration,
+                                    "error": str(error),
+                                },
+                            )
                         else:
+                            telemetry_publisher.publish_runtime(
+                                flight_execution_id=flight_execution_id,
+                                flight_id=flight_id,
+                                navproxy_stage="in_flight",
+                                event_type="calibration",
+                                event_status="completed",
+                                message="Aircraft deceleration calibration completed successfully.",
+                                details={
+                                    "profile_id": str(calibration_request["profile_id"]),
+                                    "planned_deceleration_ft_s2": converged_deceleration,
+                                    "valid_measurements": len(calibration_measurements),
+                                    "attempt_count": calibration_attempt_count,
+                                },
+                            )
+
                             LOGGER.info(
                                 "Aircraft calibration profile updated: "
                                 "profile_id=%s deceleration=%.3f ft/s^2",
@@ -2761,6 +3354,20 @@ def _execute_flight_execution(
                             "%s attempts (%s valid measurements).",
                             calibration_attempt_count,
                             len(calibration_measurements),
+                        )
+
+                        telemetry_publisher.publish_runtime(
+                            flight_execution_id=flight_execution_id,
+                            flight_id=flight_id,
+                            navproxy_stage="in_flight",
+                            event_type="calibration",
+                            event_status="failed",
+                            message="Aircraft deceleration calibration failed to converge.",
+                            details={
+                                "profile_id": str(calibration_request["profile_id"]),
+                                "attempt_count": calibration_attempt_count,
+                                "valid_measurements": len(calibration_measurements),
+                            },
                         )
 
                         result, error = patch_calibration_profile(
@@ -2819,6 +3426,24 @@ def _execute_flight_execution(
                     last_telemetry.mission_sequence
                 ),
             }
+
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="in_flight",
+            event_type="flight_monitoring",
+            event_status="failed",
+            message=(
+                "NAVProxy monitoring terminated following aircraft crash detection."
+                if crash_detected
+                else "NAVProxy monitoring terminated following loss of communications."
+            ),
+            details={
+                **details,
+                "reason": str(exc),
+                "crash_detected": crash_detected,
+            },
+        )
 
         append_flight_log(
             context=context,
@@ -2883,13 +3508,6 @@ def _execute_flight_execution(
                 "Failed to close control consumer"
             )
 
-        try:
-            telemetry_publisher.close()
-        except Exception:
-            LOGGER.exception(
-                "Failed to close telemetry publisher"
-            )
-
         if connection is not None:
             try:
                 connection.close()
@@ -2913,6 +3531,24 @@ def _execute_flight_execution(
         lifecycle_phase="post_flight",
     )
 
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="in_flight",
+        event_type="flight_monitoring",
+        event_status="completed",
+        message="NAVProxy flight monitoring completed.",
+    )
+
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="post_flight",
+        event_type="postflight",
+        event_status="started",
+        message="Postflight processing started.",
+    )
+
     postflight_result = execute_postflight(
         context
     )
@@ -2920,6 +3556,30 @@ def _execute_flight_execution(
     record_postflight_result(
         context,
         postflight_result,
+    )
+
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="post_flight",
+        event_type="postflight",
+        event_status=(
+            "completed"
+            if postflight_result.status in (
+                constants.PostflightStatus.PASSED,
+                constants.PostflightStatus.RECOVERED,
+            )
+            else "failed"
+        ),
+        message=(
+            "Postflight processing passed."
+            if postflight_result.status == constants.PostflightStatus.PASSED
+            else (
+                "Postflight processing confirmed failsafe recovery."
+                if postflight_result.status == constants.PostflightStatus.RECOVERED
+                else "Postflight processing failed."
+            )
+        ),
     )
 
     if (
@@ -2947,6 +3607,18 @@ def _execute_flight_execution(
             context.flight_id,
         )
 
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="post_flight",
+            event_type="flight_execution",
+            event_status="completed",
+            message="Flight Execution completed via failsafe recovery.",
+            details={
+                "outcome": "recovered",
+            },
+        )
+
         return FlightExecutionResult(
             completed=True,
         )
@@ -2966,6 +3638,19 @@ def _execute_flight_execution(
             context.flight_execution_id,
             context.flight_id,
         )
+
+        telemetry_publisher.publish_runtime(
+            flight_execution_id=flight_execution_id,
+            flight_id=flight_id,
+            navproxy_stage="post_flight",
+            event_type="flight_execution",
+            event_status="failed",
+            message="Flight Execution stopped due to postflight failure.",
+            details={
+                "outcome": "failed",
+            },
+        )
+
         return FlightExecutionResult(
             completed=False,
         )
@@ -2999,6 +3684,18 @@ def _execute_flight_execution(
         "NAVProxy execution completed: execution=%s flight=%s",
         context.flight_execution_id,
         context.flight_id,
+    )
+
+    telemetry_publisher.publish_runtime(
+        flight_execution_id=flight_execution_id,
+        flight_id=flight_id,
+        navproxy_stage="post_flight",
+        event_type="flight_execution",
+        event_status="completed",
+        message="Flight Execution completed normally.",
+        details={
+            "outcome": "normal",
+        },
     )
 
     return FlightExecutionResult(
@@ -3517,6 +4214,7 @@ def evaluate_vertical_conformance(
 
 def execute_preflight(
     context: FlightProcessContext,
+    telemetry_publisher: TelemetryPublisher | None = None,
 ) -> PreflightResult:
     """Execute all preflight assertions in compiler IR order."""
 
@@ -3533,10 +4231,38 @@ def execute_preflight(
     assertion_results: list[AssertionResult] = []
 
     for assertion in get_preflight_assertions(context.compiler_ir):
+        if telemetry_publisher is not None:
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=context.flight_execution_id,
+                flight_id=context.flight_id,
+                navproxy_stage="pre_flight",
+                event_type="preflight_assertion",
+                event_status="started",
+                message="Executing preflight assertion.",
+                details={
+                    "assertion": assertion,
+                },
+            )
+
         result = execute_assertion(
             context,
             assertion,
         )
+
+        if telemetry_publisher is not None:
+            telemetry_publisher.publish_runtime(
+                flight_execution_id=context.flight_execution_id,
+                flight_id=context.flight_id,
+                navproxy_stage="pre_flight",
+                event_type="preflight_assertion",
+                event_status=(
+                    "completed" if result.passed else "failed"
+                ),
+                message=result.message,
+                details={
+                    "command": result.command,
+                },
+            )
 
         assertion_results.append(result)
 
