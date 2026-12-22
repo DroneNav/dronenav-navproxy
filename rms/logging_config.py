@@ -17,7 +17,7 @@ def configure_logging() -> None:
 
   for component, filename in (
     ("server", "navproxy-rms-server.log"),
-    ("collector", "navproxy-rms-collector.log"),
+    ("subscriber", "navproxy-rms-subscriber.log"),
   ):
     logger = logging.getLogger(
       f"app.navproxy.rms.{component}"

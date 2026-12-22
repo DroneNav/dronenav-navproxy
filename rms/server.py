@@ -1,14 +1,13 @@
 from __future__ import annotations
 
+import json
 import logging
-import threading
 
-from flask import Flask, jsonify
+from flask import Flask, Response
 from waitress import serve
 
-from app.navproxy.rms.collector import main as run_collector
 from app.navproxy.rms.logging_config import configure_logging
-from app.navproxy.rms.registry import registry
+from app.navproxy.rms.subscriber import subscribe
 
 
 server_logger = logging.getLogger(
@@ -35,27 +34,40 @@ waitress_logger.setLevel(logging.INFO)
 waitress_logger.propagate = False
 
 
-@app.get("/api/rms/runtimes")
-def list_runtimes():
-  return jsonify({
-    "runtimes": registry.list_active(),
-  })
+@app.get("/api/rms/flights/<flight_execution_id>/stream")
+def stream_flight(flight_execution_id: str):
 
+  def generate():
+    messages = subscribe(flight_execution_id)
 
-def start_collector():
-  thread = threading.Thread(
-    target=run_collector,
-    name="rms-collector",
-    daemon=True,
+    try:
+      for message in messages:
+        if message is None:
+          yield ": keepalive\n\n"
+        else:
+          yield f"data: {json.dumps(message)}\n\n"
+
+    except Exception:
+      server_logger.exception(
+        "RMS streaming failed: flight_execution_id=%s",
+        flight_execution_id,
+      )
+
+    finally:
+      messages.close()
+
+  return Response(
+    generate(),
+    mimetype="text/event-stream",
+    headers={
+      "Cache-Control": "no-cache",
+      "X-Accel-Buffering": "no",
+    },
   )
-
-  thread.start()
-
-  server_logger.info("RMS collector thread started")
 
 
 def main():
-  start_collector()
+
   server_logger.info(
     "RMS production WSGI server starting on 127.0.0.1:5051"
   )
