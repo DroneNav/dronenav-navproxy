@@ -50,9 +50,13 @@ class RuntimePublisher:
     """Publish one complete runtime snapshot."""
 
     flight_execution_id = snapshot.get("flight_execution_id")
+    aviator_id = snapshot.get("aviator_id")
 
     if not isinstance(flight_execution_id, str) or not flight_execution_id.strip():
       raise ValueError("RMS message requires flight_execution_id")
+
+    if not isinstance(aviator_id, str) or not aviator_id.strip():
+      raise ValueError("RMS message requires aviator_id")
 
     self._channel.basic_publish(
       exchange=RMS_EXCHANGE,
@@ -62,7 +66,7 @@ class RuntimePublisher:
         content_type="application/json",
         delivery_mode=1,
         headers={
-          "x-stream-filter-value": flight_execution_id,
+          "x-stream-filter-value": aviator_id,
         },
       ),
     )

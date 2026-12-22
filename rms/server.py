@@ -34,11 +34,20 @@ waitress_logger.setLevel(logging.INFO)
 waitress_logger.propagate = False
 
 
-@app.get("/api/rms/flights/<flight_execution_id>/stream")
-def stream_flight(flight_execution_id: str):
+@app.get("/api/rms/aviators/<aviator_id>/stream")
+def stream_aviator(aviator_id: str):
+  return stream_messages(aviator_id)
+
+
+@app.get("/api/rms/installation/stream")
+def stream_installation():
+  return stream_messages(None)
+
+
+def stream_messages(aviator_id: str | None):
 
   def generate():
-    messages = subscribe(flight_execution_id)
+    messages = subscribe(aviator_id)
 
     try:
       for message in messages:
@@ -49,8 +58,8 @@ def stream_flight(flight_execution_id: str):
 
     except Exception:
       server_logger.exception(
-        "RMS streaming failed: flight_execution_id=%s",
-        flight_execution_id,
+        "RMS streaming failed: aviator_id=%s",
+        aviator_id,
       )
 
     finally:

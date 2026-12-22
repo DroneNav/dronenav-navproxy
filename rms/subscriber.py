@@ -24,15 +24,22 @@ RMS_STREAM = "dronenav.rms.stream"
 
 
 def subscribe(
-  flight_execution_id: str,
+  aviator_id: str | None,
 ) -> Iterator[dict[str, Any] | None]:
-  """Yield retained and live messages for one Flight Execution."""
+  """Yield retained and live messages for an Aviator or installation."""
 
-  if (
-    not isinstance(flight_execution_id, str)
-    or not flight_execution_id.strip()
+  if aviator_id is not None and (
+    not isinstance(aviator_id, str)
+    or not aviator_id.strip()
   ):
-    raise ValueError("RMS subscription requires flight_execution_id")
+    raise ValueError("Invalid RMS subscription aviator_id")
+
+  arguments = {
+    "x-stream-offset": "first",
+  }
+
+  if aviator_id is not None:
+    arguments["x-stream-filter"] = aviator_id
 
   username, password = get_rabbitmq_credentials()
 
@@ -62,8 +69,8 @@ def subscribe(
     channel.basic_qos(prefetch_count=10)
 
     subscriber_logger.info(
-      "RMS subscription opened: flight_execution_id=%s",
-      flight_execution_id,
+      "RMS subscription opened: aviator_id=%s",
+      aviator_id,
     )
 
     try:
@@ -71,10 +78,7 @@ def subscribe(
         queue=RMS_STREAM,
         auto_ack=False,
         inactivity_timeout=5.0,
-        arguments={
-          "x-stream-offset": "first",
-          "x-stream-filter": flight_execution_id,
-        },
+        arguments=arguments,
       ):
         if method is None:
           yield None
@@ -95,7 +99,10 @@ def subscribe(
 
         channel.basic_ack(method.delivery_tag)
 
-        if message.get("flight_execution_id") != flight_execution_id:
+        if (
+          aviator_id is not None
+          and message.get("aviator_id") != aviator_id
+        ):
           continue
 
         yield message
@@ -109,6 +116,6 @@ def subscribe(
       connection.close()
 
     subscriber_logger.info(
-      "RMS subscription closed: flight_execution_id=%s",
-      flight_execution_id,
+      "RMS subscription closed: aviator_id=%s",
+      aviator_id,
     )
