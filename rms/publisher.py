@@ -49,6 +49,11 @@ class RuntimePublisher:
   def publish(self, snapshot: dict[str, Any]) -> None:
     """Publish one complete runtime snapshot."""
 
+    flight_execution_id = snapshot.get("flight_execution_id")
+
+    if not isinstance(flight_execution_id, str) or not flight_execution_id.strip():
+      raise ValueError("RMS message requires flight_execution_id")
+
     self._channel.basic_publish(
       exchange=RMS_EXCHANGE,
       routing_key=RMS_ROUTING_KEY,
@@ -56,6 +61,9 @@ class RuntimePublisher:
       properties=pika.BasicProperties(
         content_type="application/json",
         delivery_mode=1,
+        headers={
+          "x-stream-filter-value": flight_execution_id,
+        },
       ),
     )
 
