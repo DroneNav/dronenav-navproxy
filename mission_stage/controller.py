@@ -15,6 +15,7 @@ from ..flight_log_service import (
     FlightProcessContext,
     append_flight_log,
 )
+from ..telemetry.telemetry_publisher import TelemetryPublisher
 
 
 SUPPORTED_FLIGHT_OPERATIONS = frozenset({
@@ -53,8 +54,10 @@ class MissionStageController:
     def __init__(
         self,
         peripheral_manager: PeripheralManager | None = None,
+        telemetry_publisher: TelemetryPublisher | None = None,
     ) -> None:
         self.peripheral_manager = peripheral_manager
+        self.telemetry_publisher = telemetry_publisher
         self.stages: list[PreparedMissionStage] = []
         self.prepared = False
 
@@ -224,6 +227,23 @@ class MissionStageController:
 
             active_stage.executor.start()
 
+            if self.telemetry_publisher is not None and context is not None:
+                self.telemetry_publisher.publish_runtime(
+                    flight_execution_id=context.flight_execution_id,
+                    flight_id=context.flight_id,
+                    navproxy_stage="in_flight",
+                    event_type="mission_stage",
+                    event_status="started",
+                    message=(
+                        f"Mission Stage started: "
+                        f"{active_stage.executor.name}."
+                    ),
+                    details={
+                        "mission_stage": active_stage.executor.name,
+                        "mission_sequence": active_stage.stage["mission_sequence"],
+                    },
+                )
+
         executor = active_stage.executor
         operation = executor.current_operation
 
@@ -259,18 +279,80 @@ class MissionStageController:
             )
 
         if (
+            executor.status == StageStatus.COMPLETED
+            and self.telemetry_publisher is not None
+            and context is not None
+        ):
+            self.telemetry_publisher.publish_runtime(
+                flight_execution_id=context.flight_execution_id,
+                flight_id=context.flight_id,
+                navproxy_stage="in_flight",
+                event_type="mission_stage",
+                event_status="completed",
+                message=f"Mission Stage completed: {executor.name}.",
+                details={
+                    "mission_stage": executor.name,
+                    "mission_sequence": active_stage.stage["mission_sequence"],
+                },
+            )
+
+        if (
             executor.status == StageStatus.FAILED
             and context is not None
         ):
             self.log_stage_failure(context, active_stage)
 
+            if self.telemetry_publisher is not None:
+                self.telemetry_publisher.publish_runtime(
+                    flight_execution_id=context.flight_execution_id,
+                    flight_id=context.flight_id,
+                    navproxy_stage="in_flight",
+                    event_type="mission_stage",
+                    event_status="failed",
+                    message=(
+                        f"Mission Stage failed: {executor.name}. "
+                        f"Reason: {executor.diagnostic_message}"
+                    ),
+                    details={
+                        "mission_stage": executor.name,
+                        "mission_sequence": active_stage.stage["mission_sequence"],
+                        "operation": executor.current_operation,
+                        "reason": executor.diagnostic_message,
+                    },
+                )
 
-    def interrupt(self, reason: str) -> None:
+
+    def interrupt(
+        self,
+        reason: str,
+        context: FlightProcessContext | None = None,
+    ) -> None:
         """Interrupt the active Mission Stage."""
 
         for prepared in self.stages:
             if prepared.executor.status == StageStatus.RUNNING:
                 prepared.executor.interrupt(reason)
+
+                if (
+                    self.telemetry_publisher is not None
+                    and context is not None
+                ):
+                    self.telemetry_publisher.publish_runtime(
+                        flight_execution_id=context.flight_execution_id,
+                        flight_id=context.flight_id,
+                        navproxy_stage="in_flight",
+                        event_type="mission_stage",
+                        event_status="warning",
+                        message=(
+                            f"Mission Stage interrupted: "
+                            f"{prepared.executor.name}. Reason: {reason}"
+                        ),
+                        details={
+                            "mission_stage": prepared.executor.name,
+                            "mission_sequence": prepared.stage["mission_sequence"],
+                            "reason": reason,
+                        },
+                    )
 
 
     def get_status(self) -> list[dict[str, Any]]:

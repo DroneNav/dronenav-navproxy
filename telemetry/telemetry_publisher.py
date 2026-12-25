@@ -139,6 +139,36 @@ class TelemetryPublisher:
 
         self._connection = pika.BlockingConnection(parameters)
         self._channel = self._connection.channel()
+        self._aviator_id: str | None = None
+        self._identity_resolved = False
+        self._pending_runtime_messages: list[dict[str, Any]] = []
+
+
+    def set_aviator_identity(
+        self,
+        aviator_id: str | None,
+    ) -> None:
+        """Establish Aviator identity and flush pending runtime events."""
+
+        if self._identity_resolved:
+            return
+
+        if isinstance(aviator_id, str) and aviator_id.strip():
+            self._aviator_id = aviator_id
+        else:
+            LOGGER.warning(
+                "RMS Aviator identity unavailable; "
+                "messages restricted to installation monitoring."
+            )
+
+        self._identity_resolved = True
+
+        pending_messages = self._pending_runtime_messages
+        self._pending_runtime_messages = []
+
+        for runtime_message in pending_messages:
+            self._publish_runtime_message(runtime_message)
+
 
     def publish(
         self,
@@ -159,6 +189,12 @@ class TelemetryPublisher:
             active_route_segment_index=active_route_segment_index,
         )
 
+        headers = {}
+
+        if self._aviator_id is not None:
+            message["aviator_id"] = self._aviator_id
+            headers["x-stream-filter-value"] = self._aviator_id
+
         self._channel.basic_publish(
             exchange=TELEMETRY_EXCHANGE,
             routing_key=TELEMETRY_ROUTING_KEY,
@@ -166,6 +202,7 @@ class TelemetryPublisher:
             properties=pika.BasicProperties(
                 content_type="application/json",
                 delivery_mode=2,
+                headers=headers,
             ),
         )
 
@@ -203,7 +240,7 @@ class TelemetryPublisher:
         message: str,
         details: dict[str, Any] | None = None,
     ) -> None:
-        """Publish one NAVProxy runtime event."""
+        """Publish or buffer one NAVProxy runtime event."""
 
         try:
             runtime_message = build_runtime_message(
@@ -216,6 +253,36 @@ class TelemetryPublisher:
                 details=details,
             )
 
+            if not self._identity_resolved:
+                self._pending_runtime_messages.append(
+                    runtime_message
+                )
+                return
+
+            self._publish_runtime_message(runtime_message)
+
+        except Exception:
+            LOGGER.exception(
+                "RMS runtime message preparation failed: "
+                "execution=%s event=%s status=%s",
+                flight_execution_id,
+                event_type,
+                event_status,
+            )
+
+    def _publish_runtime_message(
+        self,
+        runtime_message: dict[str, Any],
+    ) -> None:
+        """Publish a prepared NAVProxy runtime event."""
+
+        try:
+            headers = {}
+
+            if self._aviator_id is not None:
+                runtime_message["aviator_id"] = self._aviator_id
+                headers["x-stream-filter-value"] = self._aviator_id
+
             self._channel.basic_publish(
                 exchange=RMS_EXCHANGE,
                 routing_key=RMS_ROUTING_KEY,
@@ -223,20 +290,24 @@ class TelemetryPublisher:
                 properties=pika.BasicProperties(
                     content_type="application/json",
                     delivery_mode=1,
+                    headers=headers,
                 ),
             )
 
         except Exception:
             LOGGER.exception(
                 "RMS publishing failed: execution=%s event=%s status=%s",
-                flight_execution_id,
-                event_type,
-                event_status,
+                runtime_message.get("flight_execution_id"),
+                runtime_message.get("event_type"),
+                runtime_message.get("event_status"),
             )
 
     def close(self) -> None:
-        """Close the RabbitMQ connection."""
+        """Flush unresolved runtime events and close RabbitMQ."""
 
-        if self._connection.is_open:
-            self._connection.close()
-
+        try:
+            if not self._identity_resolved:
+                self.set_aviator_identity(None)
+        finally:
+            if self._connection.is_open:
+                self._connection.close()

@@ -254,6 +254,7 @@ class ExecutionState:
     route_timing_model: RouteTimingModel | None = None
     last_telemetry: TelemetryReading | None = None
     crash_detector: CrashDetector | None = None
+    rms_energy_health: str | None = None
 
     # Managed intersection state.
     intersection_guided_requested: bool = False
@@ -283,6 +284,11 @@ class ExecutionState:
     turn_pause_auto_resume_requested: bool = False
     turn_pause_auto_resume_requested_at: float | None = None
     turn_pause_completed: bool = False
+
+    # To detect transitions between conforming and nonconforming conditions.
+    rms_route_conforming: bool | None = None
+    rms_lane_conforming: bool | None = None
+    rms_altitude_conforming: bool | None = None
 
     # Lane conformance statistics.
     max_lane_offset_ft: float | None = None
@@ -459,6 +465,17 @@ def prepare_flight_execution(
         state.flight_execution = load_flight_execution(
             flight_execution_id=state.flight_execution_id,
         )
+
+        try:
+            state.telemetry_publisher.set_aviator_identity(
+                state.flight_execution.get("aviator_id")
+            )
+        except Exception:
+            LOGGER.exception(
+                "RMS Aviator identity initialization failed: "
+                "execution=%s",
+                state.flight_execution_id,
+            )
 
         (
             state.flight_band_id,
@@ -806,6 +823,7 @@ def prepare_preflight(
 
     state.mission_stage_controller = MissionStageController(
         state.peripheral_manager,
+        telemetry_publisher=state.telemetry_publisher,
     )
 
     if state.preflight_result.status == constants.PreflightStatus.PASSED:
@@ -1390,6 +1408,15 @@ def initialize_flight_monitoring(
         flight_execution_id=state.flight_execution_id,
         flight_id=state.flight_id,
         navproxy_stage="in_flight",
+        event_type="takeoff",
+        event_status="completed",
+        message="Aircraft departure recorded. Flight is underway.",
+    )
+
+    state.telemetry_publisher.publish_runtime(
+        flight_execution_id=state.flight_execution_id,
+        flight_id=state.flight_id,
+        navproxy_stage="in_flight",
         event_type="flight_monitoring",
         event_status="started",
         message="NAVProxy has entered in-flight processing.",
@@ -1712,6 +1739,20 @@ def process_control_messages(
             )
             state.intersection_grant_was_occupied = False
 
+            state.telemetry_publisher.publish_runtime(
+                flight_execution_id=state.flight_execution_id,
+                flight_id=state.flight_id,
+                navproxy_stage="in_flight",
+                event_type="intersection_grant",
+                event_status="passed",
+                message="Managed intersection authorization received.",
+                details={
+                    "route_node_id": str(
+                        state.intersection_grant_received_route_node_id
+                    ),
+                },
+            )
+
         elif message.get("message_type") == "intersection.granted":
             if (
                 message["payload"]["route_node_id"]
@@ -1875,6 +1916,19 @@ def process_reconnection(
                 route_segment_index,
             )
 
+            state.telemetry_publisher.publish_runtime(
+                flight_execution_id=state.flight_execution_id,
+                flight_id=state.flight_id,
+                navproxy_stage="in_flight",
+                event_type="route_resynchronization",
+                event_status="completed",
+                message="Active Route segment resynchronized following reconnection.",
+                details={
+                    "mission_sequence": observation.telemetry.mission_sequence,
+                    "route_segment_index": route_segment_index,
+                },
+            )
+
     return DispatchResult.CONTINUE_DISPATCH
 
 
@@ -1917,6 +1971,53 @@ def evaluate_flight_safety(
             energy_health=energy_estimate.health,
         )
 
+        if (
+            energy_estimate.health is not None
+            and energy_estimate.health != state.rms_energy_health
+        ):
+            energy_messages = {
+                "healthy": (
+                    "passed",
+                    "Estimated energy reserves are sufficient "
+                    "to reach the destination.",
+                ),
+                "degraded": (
+                    "warning",
+                    "Estimated energy reserves are insufficient "
+                    "to reach the destination with the required reserve.",
+                ),
+                "critical": (
+                    "warning",
+                    "Estimated energy reserves are insufficient "
+                    "to reach the failsafe location with the required reserve.",
+                ),
+            }
+
+            event_status, message = energy_messages[energy_estimate.health]
+
+            state.telemetry_publisher.publish_runtime(
+                flight_execution_id=state.flight_execution_id,
+                flight_id=state.flight_id,
+                navproxy_stage="in_flight",
+                event_type="energy_health",
+                event_status=event_status,
+                message=message,
+                details={
+                    "energy_health": energy_estimate.health,
+                    "previous_energy_health": state.rms_energy_health,
+                    "battery_percent": energy_estimate.battery_percent,
+                    "estimated_destination_percent": (
+                        energy_estimate.estimated_destination_percent
+                    ),
+                    "estimated_failsafe_percent": (
+                        energy_estimate.estimated_failsafe_percent
+                    ),
+                    "reserve_percent": energy_estimate.reserve_percent,
+                },
+            )
+
+            state.rms_energy_health = energy_estimate.health
+
     observation.failsafe_decision = evaluate_failsafe(
         observation.telemetry
     )
@@ -1928,6 +2029,15 @@ def evaluate_flight_safety(
         state.context = replace(
             state.context,
             active_failsafe_action=None,
+        )
+
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type="failsafe_clearance",
+            event_status="completed",
+            message="Active failsafe condition cleared.",
         )
 
     if (
@@ -1957,6 +2067,19 @@ def evaluate_flight_safety(
                 "Failsafe recovery mission branch active: "
                 "sequence=%s",
                 observation.telemetry.mission_sequence,
+            )
+
+            state.telemetry_publisher.publish_runtime(
+                flight_execution_id=state.flight_execution_id,
+                flight_id=state.flight_id,
+                navproxy_stage="in_flight",
+                event_type="failsafe_recovery",
+                event_status="warning",
+                message="Flight controller entered the failsafe recovery landing branch.",
+                details={
+                    "fc_mission_sequence": observation.telemetry.mission_sequence,
+                    "dronenav_mission_sequence": normalized_sequence,
+                },
             )
 
             append_flight_log(
@@ -2069,6 +2192,19 @@ def process_network_excursion(
                 telemetry.mission_sequence,
             )
 
+            state.telemetry_publisher.publish_runtime(
+                flight_execution_id=state.flight_execution_id,
+                flight_id=state.flight_id,
+                navproxy_stage="in_flight",
+                event_type="network_departure",
+                event_status="completed",
+                message="Aircraft exited Route authority and entered off-network airspace.",
+                details={
+                    "fc_mission_sequence": telemetry.mission_sequence,
+                    "route_segment_index": state.context.active_route_segment_index,
+                },
+            )
+
     if (
         excursion is not None
         and NAVPROXY_FC_MODE == "mavlink"
@@ -2128,6 +2264,19 @@ def process_network_excursion(
                     ),
                 )
 
+                state.telemetry_publisher.publish_runtime(
+                    flight_execution_id=state.flight_execution_id,
+                    flight_id=state.flight_id,
+                    navproxy_stage="in_flight",
+                    event_type="network_reentry",
+                    event_status="completed",
+                    message="Aircraft returned to Route authority.",
+                    details={
+                        "fc_mission_sequence": telemetry.mission_sequence,
+                        "route_segment_index": state.context.active_route_segment_index,
+                    },
+                )
+
     return DispatchResult.CONTINUE_DISPATCH
 
 
@@ -2169,7 +2318,8 @@ def process_mission_stage(
         )
     else:
         state.mission_stage_controller.interrupt(
-            "Flight safety intervention."
+            "Flight safety intervention.",
+            context=state.context,
         )
 
     return DispatchResult.CONTINUE_DISPATCH
@@ -2229,6 +2379,25 @@ def process_landing(
         telemetry.mission_sequence,
     )
 
+    state.telemetry_publisher.publish_runtime(
+        flight_execution_id=state.flight_execution_id,
+        flight_id=state.flight_id,
+        navproxy_stage="in_flight",
+        event_type="landing",
+        event_status="completed",
+        message=(
+            "Aircraft landing detected following failsafe recovery."
+            if state.context.active_operational_element == "failsafe_recovery"
+            else "Aircraft landing detected."
+        ),
+        details={
+            "latitude": telemetry.latitude,
+            "longitude": telemetry.longitude,
+            "fc_mission_sequence": telemetry.mission_sequence,
+            "operational_element": state.context.active_operational_element,
+        },
+    )
+
     return DispatchResult.END_FLIGHT
 
 
@@ -2272,8 +2441,35 @@ def process_departure_transition(
         )
         state.cruise_speed_ft_s = state.commanded_cruise_speed_ft_s
 
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type="cruise_speed",
+            event_status="completed",
+            message=(
+                "Governed cruise speed commanded: "
+                f"{state.commanded_cruise_speed_ft_s:g} ft/s."
+            ),
+            details={
+                "commanded_cruise_speed_ft_s": state.commanded_cruise_speed_ft_s,
+            },
+        )
+
     LOGGER.debug(
         "Transitioned from departure transition to Route authority."
+    )
+
+    state.telemetry_publisher.publish_runtime(
+        flight_execution_id=state.flight_execution_id,
+        flight_id=state.flight_id,
+        navproxy_stage="in_flight",
+        event_type="departure_transition",
+        event_status="completed",
+        message="Departure transition completed. Aircraft entered Route authority.",
+        details={
+            "route_segment_index": state.context.active_route_segment_index,
+        },
     )
 
     return DispatchResult.CONTINUE_DISPATCH
@@ -2352,6 +2548,39 @@ def evaluate_managed_intersection(
                 intersection_state,
                 state.context.flight_execution_id,
             )
+
+            managed_type = managed_intersection.get("type", "intersection")
+
+            runtime_events = {
+                "reserved": (
+                    f"{managed_type}_reservation",
+                    "completed",
+                    f"Managed {managed_type} reserved.",
+                ),
+                "occupied": (
+                    f"{managed_type}_occupancy",
+                    "started",
+                    f"Managed {managed_type} occupied.",
+                ),
+            }
+
+            runtime_event = runtime_events.get(intersection_state)
+
+            if runtime_event is not None:
+                event_type, event_status, message = runtime_event
+
+                state.telemetry_publisher.publish_runtime(
+                    flight_execution_id=state.flight_execution_id,
+                    flight_id=state.flight_id,
+                    navproxy_stage="in_flight",
+                    event_type=event_type,
+                    event_status=event_status,
+                    message=message,
+                    details={
+                        "route_node_id": str(route_node_id),
+                        "managed_type": managed_type,
+                    },
+                )
 
             state.last_logged_intersection_state = intersection_state
             state.last_logged_intersection_route_node_id = route_node_id
@@ -2751,6 +2980,23 @@ def process_intersection_hold(
         state.intersection_guided_requested = True
         state.intersection_guided_requested_at = time.monotonic()
 
+        managed_type = managed_intersection.get("type", "intersection")
+
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type=f"{managed_type}_hold",
+            event_status="started",
+            message=f"Initiating HOLD for managed {managed_type}.",
+            details={
+                "route_node_id": str(
+                    managed_intersection["route_node_id"]
+                ),
+                "hold_position": intersection_hold_position,
+            },
+        )
+
     if (
         state.intersection_guided_requested
         and not state.intersection_guided_target_sent
@@ -2775,6 +3021,27 @@ def process_intersection_hold(
         )
 
         if holding_coordinate is None:
+            managed_type = managed_intersection.get("type", "intersection")
+
+            state.telemetry_publisher.publish_runtime(
+                flight_execution_id=state.flight_execution_id,
+                flight_id=state.flight_id,
+                navproxy_stage="in_flight",
+                event_type=f"{managed_type}_hold",
+                event_status="failed",
+                message=(
+                    f"Unable to establish HOLD for managed {managed_type}. "
+                    "No valid holding coordinate for assigned queue position."
+                ),
+                details={
+                    "route_node_id": str(
+                        managed_intersection["route_node_id"]
+                    ),
+                    "route_id": str(segment["route_id"]),
+                    "hold_position": intersection_hold_position,
+                },
+            )
+
             raise RuntimeError(
                 "No valid HOLD coordinate for assigned "
                 f"queue position {intersection_hold_position} "
@@ -2803,6 +3070,29 @@ def process_intersection_hold(
 
         state.intersection_guided_target_sent = True
 
+        managed_type = managed_intersection.get("type", "intersection")
+
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type=f"{managed_type}_hold",
+            event_status="waiting",
+            message=(
+                f"Holding position commanded for managed {managed_type}. "
+                "Awaiting authorization to resume flight."
+            ),
+            details={
+                "route_node_id": str(
+                    managed_intersection["route_node_id"]
+                ),
+                "hold_position": intersection_hold_position,
+                "longitude": holding_coordinate[0],
+                "latitude": holding_coordinate[1],
+                "altitude_msl_m": altitude_msl_m,
+            },
+        )
+
     if (
         state.intersection_guided_requested
         and not state.intersection_guided_target_sent
@@ -2815,8 +3105,28 @@ def process_intersection_hold(
             >= 5.0
         )
     ):
+        managed_type = (managed_intersection or {}).get(
+            "type", "intersection"
+        )
+
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type=f"{managed_type}_hold",
+            event_status="failed",
+            message=(
+                f"Unable to establish HOLD for managed {managed_type}. "
+                "Flight Controller did not confirm GUIDED mode."
+            ),
+            details={
+                "timeout_seconds": 5.0,
+                "flight_mode": telemetry.flight_mode,
+            },
+        )
+
         raise RuntimeError(
-            "ArduPilot did not confirm GUIDED mode within 5 seconds."
+            "FC did not confirm GUIDED mode within 5 seconds."
         )
 
     if (
@@ -2824,8 +3134,28 @@ def process_intersection_hold(
         and not state.intersection_auto_resume_requested
         and telemetry.flight_mode != "GUIDED"
     ):
+        managed_type = (managed_intersection or {}).get(
+            "type", "intersection"
+        )
+
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type=f"{managed_type}_hold",
+            event_status="failed",
+            message=(
+                f"Managed {managed_type} HOLD failed. "
+                "Flight Controller unexpectedly exited GUIDED mode."
+            ),
+            details={
+                "expected_flight_mode": "GUIDED",
+                "flight_mode": telemetry.flight_mode,
+            },
+        )
+
         raise RuntimeError(
-            "ArduPilot unexpectedly exited GUIDED HOLD."
+            "FC unexpectedly exited GUIDED HOLD."
         )
 
     if (
@@ -2851,6 +3181,26 @@ def process_intersection_hold(
         state.intersection_auto_resume_requested = True
         state.intersection_auto_resume_requested_at = time.monotonic()
 
+        managed_type = managed_intersection.get("type", "intersection")
+
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type=f"{managed_type}_resume",
+            event_status="started",
+            message=(
+                f"Authorized to proceed through managed {managed_type}. "
+                "Requesting AUTO mode to resume flight."
+            ),
+            details={
+                "route_node_id": str(
+                    managed_intersection["route_node_id"]
+                ),
+                "intersection_state": intersection_state,
+            },
+        )
+
     if (
         state.intersection_auto_resume_requested
         and state.intersection_auto_resume_requested_at is not None
@@ -2861,8 +3211,29 @@ def process_intersection_hold(
             >= 5.0
         )
     ):
+        managed_type = (managed_intersection or {}).get(
+            "type", "intersection"
+        )
+
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type=f"{managed_type}_resume",
+            event_status="failed",
+            message=(
+                f"Unable to resume flight from managed {managed_type} HOLD. "
+                "Flight Controller did not confirm AUTO mode."
+            ),
+            details={
+                "timeout_seconds": 5.0,
+                "expected_flight_mode": "AUTO",
+                "flight_mode": telemetry.flight_mode,
+            },
+        )
+
         raise RuntimeError(
-            "ArduPilot did not confirm AUTO mode within 5 seconds."
+            "FC did not confirm AUTO mode within 5 seconds."
         )
 
     if (
@@ -2890,6 +3261,26 @@ def process_intersection_hold(
         state.intersection_grant_was_occupied = False
         state.intersection_hold_completed_route_node_id = (
             managed_intersection["route_node_id"]
+        )
+
+        managed_type = managed_intersection.get("type", "intersection")
+
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type=f"{managed_type}_resume",
+            event_status="completed",
+            message=(
+                f"Flight resumed from managed {managed_type} HOLD. "
+                "AUTO mode confirmed and governed cruise speed commanded."
+            ),
+            details={
+                "route_node_id": str(
+                    managed_intersection["route_node_id"]
+                ),
+                "cruise_speed_ft_s": state.cruise_speed_ft_s,
+            },
         )
 
     return DispatchResult.CONTINUE_DISPATCH
@@ -2987,9 +3378,47 @@ def process_route_progression(
                 state.context.active_route_segment_index,
             )
 
+            if managed_intersection is not None:
+                managed_type = managed_intersection.get(
+                    "type", "intersection"
+                )
+
+                state.telemetry_publisher.publish_runtime(
+                    flight_execution_id=state.flight_execution_id,
+                    flight_id=state.flight_id,
+                    navproxy_stage="in_flight",
+                    event_type=f"{managed_type}_traversal",
+                    event_status="completed",
+                    message=f"Managed {managed_type} traversal completed.",
+                    details={
+                        "route_node_id": str(
+                            managed_intersection["route_node_id"]
+                        ),
+                        "managed_type": managed_type,
+                        "route_segment_index": (
+                            state.context.active_route_segment_index
+                        ),
+                    },
+                )
+
             observation.segment = get_route_conformance_segment(
                 state.context.compiler_ir,
                 state.context.active_route_segment_index,
+            )
+
+            state.telemetry_publisher.publish_runtime(
+                flight_execution_id=state.flight_execution_id,
+                flight_id=state.flight_id,
+                navproxy_stage="in_flight",
+                event_type="route_segment_advancement",
+                event_status="completed",
+                message=(
+                    "Advanced to Route segment "
+                    f"{state.context.active_route_segment_index}."
+                ),
+                details={
+                    "route_segment_index": state.context.active_route_segment_index,
+                },
             )
 
     return DispatchResult.CONTINUE_DISPATCH
@@ -3069,6 +3498,27 @@ def process_failsafe_action(
             active_failsafe_action="abort_to_failsafe",
         )
 
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type="failsafe_triggered",
+            event_status="warning",
+            message=(
+                "Failsafe triggered. Abort to failsafe landing required. "
+                f"Reason: {failsafe_decision.reason}"
+            ),
+            details={
+                "action": failsafe_decision.action,
+                "reason": failsafe_decision.reason,
+                "route_segment_index": (
+                    state.context.active_route_segment_index
+                ),
+                "failsafe_coordinate": failsafe_coordinate,
+                "failsafe_mission_sequence": failsafe_mission_sequence,
+            },
+        )
+
     if (
         failsafe_decision.action == "land_now"
         and state.context.active_failsafe_action != "land_now"
@@ -3099,6 +3549,25 @@ def process_failsafe_action(
         state.context = replace(
             state.context,
             active_failsafe_action="land_now",
+        )
+
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type="failsafe_triggered",
+            event_status="warning",
+            message=(
+                "Failsafe triggered. Immediate landing required. "
+                f"Reason: {failsafe_decision.reason}"
+            ),
+            details={
+                "action": failsafe_decision.action,
+                "reason": failsafe_decision.reason,
+                "route_segment_index": (
+                    state.context.active_route_segment_index
+                ),
+            },
         )
 
     return DispatchResult.CONTINUE_DISPATCH
@@ -3143,6 +3612,23 @@ def process_arrival_transition(
 
         LOGGER.debug(
             "Transitioned from Route authority to arrival transition."
+        )
+
+        state.telemetry_publisher.publish_runtime(
+            flight_execution_id=state.flight_execution_id,
+            flight_id=state.flight_id,
+            navproxy_stage="in_flight",
+            event_type="arrival_transition",
+            event_status="started",
+            message=(
+                "Route traversal completed. "
+                "Aircraft entered the arrival transition."
+            ),
+            details={
+                "route_segment_index": (
+                    state.context.active_route_segment_index
+                ),
+            },
         )
 
         return DispatchResult.NEXT_OBSERVATION
@@ -3202,6 +3688,33 @@ def evaluate_horizontal_conformance(
         conformance["inside"]
     )
 
+    route_conforming = bool(conformance["inside"])
+
+    if route_conforming != state.rms_route_conforming:
+        if not route_conforming or state.rms_route_conforming is False:
+            state.telemetry_publisher.publish_runtime(
+                flight_execution_id=state.flight_execution_id,
+                flight_id=state.flight_id,
+                navproxy_stage="in_flight",
+                event_type="route_conformance",
+                event_status="passed" if route_conforming else "violation",
+                message=(
+                    "Route conformance restored."
+                    if route_conforming
+                    else "Aircraft moved outside the authorized flight Route."
+                ),
+                details={
+                    "route_id": str(segment["route_id"]),
+                    "route_segment_index": segment["route_segment_index"],
+                    "centerline_offset_ft": conformance["distance_ft"],
+                    "allowed_offset_ft": conformance["half_width_ft"],
+                    "latitude": telemetry.latitude,
+                    "longitude": telemetry.longitude,
+                },
+            )
+
+        state.rms_route_conforming = route_conforming
+
     if not conformance["inside"]:
         LOGGER.warning(
             "Route conformance violation: "
@@ -3253,6 +3766,32 @@ def evaluate_horizontal_conformance(
     observation.calibration_lane_conforming = bool(
         lane_conformance["inside"]
     )
+
+    lane_conforming = bool(lane_conformance["inside"])
+
+    if lane_conforming != state.rms_lane_conforming:
+        if not lane_conforming or state.rms_lane_conforming is False:
+            state.telemetry_publisher.publish_runtime(
+                flight_execution_id=state.flight_execution_id,
+                flight_id=state.flight_id,
+                navproxy_stage="in_flight",
+                event_type="lane_conformance",
+                event_status="passed" if lane_conforming else "violation",
+                message=(
+                    "Route lane conformance restored."
+                    if lane_conforming
+                    else "Aircraft moved outside the assigned Route lane."
+                ),
+                details={
+                    "route_id": str(segment["route_id"]),
+                    "lane_offset_ft": lane_conformance["distance_ft"],
+                    "allowed_offset_ft": lane_conformance["half_width_ft"],
+                    "latitude": telemetry.latitude,
+                    "longitude": telemetry.longitude,
+                },
+            )
+
+        state.rms_lane_conforming = lane_conforming
 
     diagnostic_lane_conformance = lane_conformance
     diagnostic_segment = segment
@@ -3421,6 +3960,36 @@ def process_vertical_conformance(
     observation.calibration_altitude_conforming = bool(
         vertical_conformance
     )
+
+    altitude_conforming = bool(vertical_conformance)
+
+    if altitude_conforming != state.rms_altitude_conforming:
+        if not altitude_conforming or state.rms_altitude_conforming is False:
+            state.telemetry_publisher.publish_runtime(
+                flight_execution_id=state.flight_execution_id,
+                flight_id=state.flight_id,
+                navproxy_stage="in_flight",
+                event_type="altitude_conformance",
+                event_status="passed" if altitude_conforming else "violation",
+                message=(
+                    "Altitude conformance restored."
+                    if altitude_conforming
+                    else "Aircraft moved outside the authorized altitude range."
+                ),
+                details={
+                    "aircraft_altitude_ft": actual_agl_ft,
+                    "minimum_altitude_ft": (
+                        state.context.compiler_ir["mission"]["minimum_agl_ft"]
+                    ),
+                    "maximum_altitude_ft": (
+                        state.context.compiler_ir["mission"]["maximum_agl_ft"]
+                    ),
+                    "latitude": telemetry.latitude,
+                    "longitude": telemetry.longitude,
+                },
+            )
+
+        state.rms_altitude_conforming = altitude_conforming
 
     if not vertical_conformance:
         LOGGER.warning(
