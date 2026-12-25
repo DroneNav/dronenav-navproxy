@@ -1739,13 +1739,26 @@ def process_control_messages(
             )
             state.intersection_grant_was_occupied = False
 
+            managed_type = "intersection"
+
+            for managed_feature in state.context.compiler_ir["mission"].get(
+                "managed_intersections", []
+            ):
+                if str(managed_feature["route_node_id"]) == str(
+                    state.intersection_grant_received_route_node_id
+                ):
+                    managed_type = managed_feature.get(
+                        "type", "intersection"
+                    )
+                    break
+
             state.telemetry_publisher.publish_runtime(
                 flight_execution_id=state.flight_execution_id,
                 flight_id=state.flight_id,
                 navproxy_stage="in_flight",
-                event_type="intersection_grant",
+                event_type=f"{managed_type}_grant",
                 event_status="passed",
-                message="Managed intersection authorization received.",
+                message=f"Managed {managed_type} authorization received.",
                 details={
                     "route_node_id": str(
                         state.intersection_grant_received_route_node_id
